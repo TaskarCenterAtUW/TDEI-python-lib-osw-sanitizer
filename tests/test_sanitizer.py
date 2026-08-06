@@ -1,7 +1,7 @@
 import json
 import math
 import os
-import tomllib
+import re
 import tempfile
 import unittest
 import zipfile
@@ -1376,8 +1376,12 @@ class TestPackageVersion(unittest.TestCase):
 
     def test_version_sources_agree(self):
         repo_root = Path(__file__).resolve().parent.parent
-        with open(repo_root / "pyproject.toml", "rb") as pyproject_file:
-            pyproject_version = tomllib.load(pyproject_file)["project"]["version"]
+        # Read the one field by hand: tomllib is 3.11+, and this suite runs on
+        # 3.10 too.
+        with open(repo_root / "pyproject.toml", "r", encoding="utf-8") as pyproject_file:
+            match = re.search(r'^version = "([^"]+)"', pyproject_file.read(), re.MULTILINE)
+        self.assertIsNotNone(match, "pyproject.toml has no version")
+        pyproject_version = match.group(1)
 
         namespace = {}
         with open(repo_root / "version.py", "r", encoding="utf-8") as version_file:
