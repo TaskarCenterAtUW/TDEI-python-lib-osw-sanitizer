@@ -16,8 +16,7 @@ def sanitize_with_defaults():
 def sanitize_with_config():
     config = SanitizationConfig(
         coordinate_precision=7,
-        max_geometry_vertices=2000,
-        allow_zero_length_lines=False,
+        coordinate_rounding="round",
     )
     sanitizer = OSWSanitization(
         input_path=INPUT_ZIP_FILE,

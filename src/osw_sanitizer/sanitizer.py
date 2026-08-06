@@ -1,17 +1,18 @@
 import gc
-import copy
 import json
 import math
 import os
 import shutil
 import zipfile
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
 import ijson
+from python_osw_validation import OSW_DATASET_FILES, dataset_key_for_filename
 
-from .config import SanitizationConfig
+from .config import ROUND, SanitizationConfig
 from .result import SanitizationResult
+from .validation import SanitizedDatasetValidationError, validate_dataset
 
 
 class DatasetValidationError(Exception):
@@ -25,7 +26,12 @@ class DatasetValidationError(Exception):
 
 class OSWSanitization:
     GEOJSON_ENCODINGS = ("utf-8", "utf-8-sig", "cp1252", "latin-1")
-    OSW_DATASET_KEYS = ("edges", "lines", "nodes", "points", "polygons", "zones")
+    # Supported dataset keys and filename forms are owned by
+    # python-osw-validation so the sanitizer keeps exactly the files the
+    # validator accepts:
+    #   <key>.geojson, *.<key>.geojson,
+    #   <key>.OSW.geojson, *.<key>.OSW.geojson
+    OSW_DATASET_KEYS = tuple(OSW_DATASET_FILES.keys())
 
     def __init__(
         self,
@@ -33,8 +39,8 @@ class OSWSanitization:
         output_dir: Optional[str] = None,
         config: Optional[SanitizationConfig] = None,
         coordinate_precision: Optional[int] = None,
-        max_geometry_vertices: Optional[int] = None,
-        allow_zero_length_lines: Optional[bool] = None,
+        coordinate_rounding: Optional[str] = None,
+        validate_output: Optional[bool] = None,
     ) -> None:
         if config is not None and not isinstance(config, SanitizationConfig):
             raise TypeError("config must be a SanitizationConfig instance.")
@@ -46,15 +52,15 @@ class OSWSanitization:
                     if coordinate_precision is None
                     else coordinate_precision
                 ),
-                max_geometry_vertices=(
-                    default_config.max_geometry_vertices
-                    if max_geometry_vertices is None
-                    else max_geometry_vertices
+                coordinate_rounding=(
+                    default_config.coordinate_rounding
+                    if coordinate_rounding is None
+                    else coordinate_rounding
                 ),
-                allow_zero_length_lines=(
-                    default_config.allow_zero_length_lines
-                    if allow_zero_length_lines is None
-                    else allow_zero_length_lines
+                validate_output=(
+                    default_config.validate_output
+                    if validate_output is None
+                    else validate_output
                 ),
             )
         self.input_path = input_path
@@ -92,6 +98,18 @@ class OSWSanitization:
             if not os.path.isfile(input_zip_path):
                 return cls._failure(f"Input dataset not found at path: {input_zip_path}")
 
+            # The sanitizer only accepts OSW dataset ZIP archives. Reject anything
+            # else up front so callers get a clear message instead of a
+            # BadZipFile surfacing as a generic failure.
+            if not input_zip_path.lower().endswith(".zip"):
+                return cls._failure(
+                    f"Input dataset must be a .zip file: {input_zip_path}"
+                )
+            if not zipfile.is_zipfile(input_zip_path):
+                return cls._failure(
+                    f"Input dataset is not a valid zip archive: {input_zip_path}"
+                )
+
             os.makedirs(output_dir, exist_ok=True)
             extraction_dir = os.path.join(output_dir, "extracted")
             sanitized_root_dir = os.path.join(output_dir, "sanitized")
@@ -110,26 +128,37 @@ class OSWSanitization:
             change_summary = {
                 "removed_values": False,
                 "precision_updates": False,
-                "removed_edges": False,
-                "split_edges": False,
                 "removed_files": False,
+                "added_nodes": False,
+                "updated_nodes": False,
+                "collapsed_nodes": False,
             }
-            generated_nodes: List[Dict[str, Any]] = []
-            nodes_file_written = False
+            sanitized_files: Dict[Any, List[str]] = {}
 
             for current_root, _, files in os.walk(dataset_root):
                 relative_root = os.path.relpath(current_root, dataset_root)
-                if cls._should_skip_relative_path(relative_root):
-                    continue
+                skipped_root = cls._should_skip_relative_path(relative_root)
                 sanitized_root = sanitized_root_dir if relative_root == "." else os.path.join(sanitized_root_dir, relative_root)
-                os.makedirs(sanitized_root, exist_ok=True)
+                if not skipped_root:
+                    os.makedirs(sanitized_root, exist_ok=True)
 
                 for filename in sorted(files, key=cls._filename_sort_key):
-                    if cls._should_skip_filename(filename):
+                    relative_filename = filename if relative_root == "." else os.path.join(relative_root, filename)
+                    if skipped_root or cls._should_skip_filename(filename):
+                        # macOS packs __MACOSX/, ._ resource forks, and
+                        # .DS_Store into zips. They are never part of the
+                        # dataset, so drop and log them.
+                        fixes["removedFiles"].append(
+                            {
+                                "filename": relative_filename,
+                                "fixType": "macos_metadata_removed",
+                                "action": "removed_from_sanitized_output",
+                            }
+                        )
+                        change_summary["removed_files"] = True
                         continue
                     source_path = os.path.join(current_root, filename)
                     target_path = os.path.join(sanitized_root, filename)
-                    relative_filename = filename if relative_root == "." else os.path.join(relative_root, filename)
                     if not cls._is_supported_osw_filename(filename):
                         fixes["removedFiles"].append(
                             {
@@ -141,65 +170,89 @@ class OSWSanitization:
                         change_summary["removed_files"] = True
                         continue
                     if filename.lower().endswith(".geojson"):
-                        file_metadata = cls._sanitize_geojson_file(
-                            source_path, target_path, config, generated_nodes
-                        )
-                        if cls._dataset_key_for_filename(filename) == "nodes":
-                            nodes_file_written = True
+                        file_metadata = cls._sanitize_geojson_file(source_path, target_path, config)
+                        sanitized_files.setdefault(
+                            cls._dataset_key_for_filename(filename), []
+                        ).append(target_path)
                         # Only record files that actually changed; skipping
                         # untouched files keeps fixes.json free of empty entries.
                         removed_tags = file_metadata["removedTags"]
                         precision_updates = file_metadata["precisionUpdates"]
-                        removed_edges = file_metadata["removedEdges"]
-                        split_edges = file_metadata["splitEdges"]
-                        added_nodes = file_metadata["addedNodes"]
                         if removed_tags:
                             change_summary["removed_values"] = True
                         if precision_updates:
                             change_summary["precision_updates"] = True
-                        if removed_edges:
-                            change_summary["removed_edges"] = True
-                        if split_edges:
-                            change_summary["split_edges"] = True
-                        if removed_tags or precision_updates or removed_edges or split_edges or added_nodes:
+                        if removed_tags or precision_updates:
                             file_entry: Dict[str, Any] = {"filename": file_metadata["filename"]}
                             if removed_tags:
                                 file_entry["removedTags"] = removed_tags
                             if precision_updates:
                                 file_entry["precisionUpdates"] = precision_updates
-                            if removed_edges:
-                                file_entry["removedEdges"] = removed_edges
-                            if split_edges:
-                                file_entry["splitEdges"] = split_edges
-                            if added_nodes:
-                                file_entry["addedNodes"] = added_nodes
                             fixes["files"].append(file_entry)
                     else:
                         shutil.copy2(source_path, target_path)
 
-            if generated_nodes and not nodes_file_written:
-                nodes_path = os.path.join(sanitized_root_dir, "nodes.geojson")
-                cls._write_generated_nodes_file(nodes_path, generated_nodes)
-                fixes["files"].append(
-                    {
-                        "filename": "nodes.geojson",
-                        "addedNodes": cls._generated_node_logs(generated_nodes),
-                    }
-                )
-                change_summary["split_edges"] = True
+            # Cross-file pass: every _u_id / _v_id / _w_id must resolve to a
+            # node. Missing ones are created in the nodes file, so this can add
+            # more nodes than the input carried.
+            cls._reconcile_node_references(
+                sanitized_root_dir, sanitized_files, fixes, change_summary
+            )
+
+            # Duplicate node geometry is allowed, duplicate node ids are not.
+            cls._enforce_unique_node_ids(sanitized_files, fixes, change_summary)
+
+            # Nodes describing the same place and tags collapse into one, and
+            # every reference to a collapsed node follows the survivor.
+            cls._collapse_duplicate_nodes(sanitized_files, fixes, change_summary)
+
+            # Last word: the graph has to be intact after all of the above.
+            cls._verify_node_references(sanitized_files, fixes)
 
             fixes_json_path = os.path.join(output_dir, "fixes.json")
             with open(fixes_json_path, "w", encoding="utf-8") as fixes_file:
-                json.dump(fixes, fixes_file, indent=2, ensure_ascii=True)
+                json.dump(fixes, fixes_file, indent=2, ensure_ascii=True, allow_nan=False)
 
             input_filename = os.path.basename(input_zip_path)
-            updated_dataset_zip = os.path.join(output_dir, input_filename)
-            cls._create_zip_from_directory(sanitized_root_dir, updated_dataset_zip)
+            sanitized_dataset_zip = os.path.join(output_dir, input_filename)
+            cls._create_zip_from_directory(sanitized_root_dir, sanitized_dataset_zip)
+
+            if not config.validate_output:
+                return SanitizationResult(
+                    success=True,
+                    message=cls._build_message(change_summary),
+                    updated_dataset_zip=sanitized_dataset_zip,
+                    fixes_json=fixes_json_path,
+                )
+
+            # The bundle is published either way: on success validation_issues
+            # is empty, and on failure it carries the issues the caller needs
+            # to fix the dataset. Only the result's success and message differ.
+            try:
+                issues = validate_dataset(sanitized_dataset_zip, config)
+                validation_error = None
+            except SanitizedDatasetValidationError as exc:
+                issues = exc.issues
+                validation_error = str(exc)
+
+            validation_issues_path = os.path.join(output_dir, "validation_issues.json")
+            with open(validation_issues_path, "w", encoding="utf-8") as issues_file:
+                json.dump(
+                    {"issues": issues}, issues_file, indent=2, ensure_ascii=True, allow_nan=False
+                )
+
+            # The published artifact is the bundle: the sanitized dataset zip
+            # travels inside it alongside both reports.
+            osw_data_zip = os.path.join(output_dir, "osw_data.zip")
+            cls._create_zip_from_files(
+                osw_data_zip,
+                [sanitized_dataset_zip, fixes_json_path, validation_issues_path],
+            )
 
             return SanitizationResult(
-                success=True,
-                message=cls._build_message(change_summary),
-                updated_dataset_zip=updated_dataset_zip,
+                success=validation_error is None,
+                message=validation_error or cls._build_message(change_summary),
+                updated_dataset_zip=osw_data_zip,
                 fixes_json=fixes_json_path,
             )
         except DatasetValidationError as exc:
@@ -208,25 +261,554 @@ class OSWSanitization:
             return cls._failure(f"Sanitization failed: {exc}")
 
     @classmethod
+    def _reconcile_node_references(
+        cls,
+        sanitized_root_dir: str,
+        sanitized_files: Dict[Any, List[str]],
+        fixes: Dict[str, Any],
+        change_summary: Dict[str, bool],
+    ) -> None:
+        """
+        Make every node reference resolvable. Edges carry `_u_id` / `_v_id`
+        (the first and last vertex of the LineString); zones carry a `_w_id`
+        array (one id per ring vertex). A reference that no node declares is
+        not repointed: the referenced id is authoritative, so a node with that
+        exact `_id` is created at the coordinate the reference implies.
+        """
+        node_paths = sanitized_files.get("nodes", [])
+        referencing_paths = [
+            (path, roles)
+            for key, roles in (("edges", ("_u_id", "_v_id")), ("zones", ("_w_id",)))
+            for path in sanitized_files.get(key, [])
+        ]
+        if not referencing_paths:
+            return
+
+        node_ids = cls._collect_node_ids(node_paths)
+        generated_nodes: List[Dict[str, Any]] = []
+
+        for path, roles in referencing_paths:
+            added, unresolved = cls._add_missing_referenced_nodes(
+                path, roles, node_ids, generated_nodes
+            )
+            if added or unresolved:
+                entry = cls._fixes_entry(fixes, os.path.basename(path))
+                if added:
+                    entry.setdefault("addedNodeReferences", []).extend(added)
+                if unresolved:
+                    entry.setdefault("unresolvedReferences", []).extend(unresolved)
+
+        if not generated_nodes:
+            return
+
+        change_summary["added_nodes"] = True
+        if node_paths:
+            nodes_path = node_paths[0]
+            cls._append_features(nodes_path, generated_nodes)
+        else:
+            nodes_path = os.path.join(sanitized_root_dir, "nodes.geojson")
+            cls._write_feature_collection(nodes_path, generated_nodes)
+            sanitized_files.setdefault("nodes", []).append(nodes_path)
+
+        cls._fixes_entry(fixes, os.path.basename(nodes_path)).setdefault(
+            "addedNodes", []
+        ).extend(
+            {
+                "featureId": node["properties"]["_id"],
+                "fixType": "missing_node_created",
+                "action": "added_feature",
+            }
+            for node in generated_nodes
+        )
+
+    @classmethod
+    def _enforce_unique_node_ids(
+        cls,
+        sanitized_files: Dict[Any, List[str]],
+        fixes: Dict[str, Any],
+        change_summary: Dict[str, bool],
+    ) -> None:
+        """
+        Duplicate node geometry is allowed; duplicate `_id`s are not, since a
+        reference has to name exactly one node. A repeated `_id` on an
+        identical node is dropped, and on a differing node is reassigned a
+        free id — the first node to claim an id keeps it, so every existing
+        reference stays pointed at the same node.
+        """
+        node_paths = sanitized_files.get("nodes", [])
+        if not node_paths:
+            return
+
+        used_ids = set(cls._collect_node_ids(node_paths))
+        fingerprints: Dict[str, str] = {}
+
+        for path in node_paths:
+            removed: List[Dict[str, Any]] = []
+            reassigned: List[Dict[str, Any]] = []
+
+            def transform(feature: Dict[str, Any], feature_index: int) -> List[Dict[str, Any]]:
+                properties = feature.get("properties") or {}
+                node_id = properties.get("_id")
+                if not isinstance(node_id, str) or not node_id:
+                    return [feature]
+
+                fingerprint = cls._feature_fingerprint(feature)
+                if node_id not in fingerprints:
+                    fingerprints[node_id] = fingerprint
+                    return [feature]
+
+                if fingerprints[node_id] == fingerprint:
+                    removed.append(
+                        {
+                            "featureIndex": feature_index,
+                            "featureId": node_id,
+                            "fixType": "duplicate_node_removed",
+                            "action": "removed_feature",
+                        }
+                    )
+                    return []
+
+                replacement_id = cls._unique_node_id(node_id, used_ids)
+                used_ids.add(replacement_id)
+                fingerprints[replacement_id] = fingerprint
+                properties["_id"] = replacement_id
+                feature["properties"] = properties
+                reassigned.append(
+                    {
+                        "featureIndex": feature_index,
+                        "previousId": node_id,
+                        "featureId": replacement_id,
+                        "fixType": "duplicate_node_id_reassigned",
+                        "action": "updated_feature",
+                    }
+                )
+                return [feature]
+
+            cls._stream_transform_geojson(path, transform)
+
+            if removed or reassigned:
+                change_summary["updated_nodes"] = True
+                entry = cls._fixes_entry(fixes, os.path.basename(path))
+                if removed:
+                    entry.setdefault("removedNodes", []).extend(removed)
+                if reassigned:
+                    entry.setdefault("reassignedNodeIds", []).extend(reassigned)
+
+    @classmethod
+    def _verify_node_references(
+        cls,
+        sanitized_files: Dict[Any, List[str]],
+        fixes: Dict[str, Any],
+    ) -> None:
+        """
+        Final check that the network graph is intact: every `_u_id` / `_v_id` /
+        `_w_id` resolves to a node that still exists after the nodes were
+        created, re-ided, and collapsed.
+
+        A reference the sanitizer already reported as unplaceable stays a
+        finding. Any other dangling reference means a preceding pass broke the
+        graph, which fails the run rather than shipping a broken dataset.
+        """
+        node_coordinates = cls._collect_node_ids(sanitized_files.get("nodes", []))
+        node_ids = set(node_coordinates)
+        unplaceable = cls._unplaceable_reference_ids(fixes)
+
+        reference_count = 0
+        dangling: List[Dict[str, Any]] = []
+        misplaced: List[Dict[str, Any]] = []
+
+        for key, roles in (("edges", ("_u_id", "_v_id")), ("zones", ("_w_id",))):
+            for path in sanitized_files.get(key, []):
+                filename = os.path.basename(path)
+                for feature_index, feature in cls._iter_features(path):
+                    for role in roles:
+                        for reference_id, coordinate in cls._reference_coordinates(feature, role):
+                            if not isinstance(reference_id, str) or not reference_id:
+                                continue
+                            reference_count += 1
+                            if reference_id not in node_ids:
+                                if reference_id not in unplaceable:
+                                    raise DatasetValidationError(
+                                        f"{filename}: feature {feature_index} property "
+                                        f"'{role}' points at node '{reference_id}', which "
+                                        f"no longer exists"
+                                    )
+                                dangling.append(
+                                    {
+                                        "filename": filename,
+                                        "featureIndex": feature_index,
+                                        "property": role,
+                                        "referenceId": reference_id,
+                                        "finding": "reference_not_resolvable",
+                                    }
+                                )
+                                continue
+                            if coordinate is not None and not cls._same_coordinate(
+                                node_coordinates.get(reference_id), coordinate
+                            ):
+                                misplaced.append(
+                                    {
+                                        "filename": filename,
+                                        "featureIndex": feature_index,
+                                        "property": role,
+                                        "referenceId": reference_id,
+                                        "finding": "node_away_from_referencing_vertex",
+                                    }
+                                )
+
+        fixes["verification"] = {
+            "nodeCount": len(node_ids),
+            "referenceCount": reference_count,
+            "graphIntact": not dangling,
+            "danglingReferences": dangling,
+            "misplacedReferences": misplaced,
+        }
+
+    @staticmethod
+    def _unplaceable_reference_ids(fixes: Dict[str, Any]) -> Any:
+        unplaceable = set()
+        for entry in fixes["files"]:
+            for unresolved in entry.get("unresolvedReferences", []):
+                reference_id = unresolved.get("referenceId")
+                if isinstance(reference_id, str) and reference_id:
+                    unplaceable.add(reference_id)
+        return unplaceable
+
+    @staticmethod
+    def _same_coordinate(left: Any, right: Any) -> bool:
+        if not isinstance(left, list) or not isinstance(right, list):
+            return False
+        if len(left) < 2 or len(right) < 2:
+            return False
+        return all(
+            Decimal(str(left_value)) == Decimal(str(right_value))
+            for left_value, right_value in zip(left[:2], right[:2])
+        )
+
+    @classmethod
+    def _collapse_duplicate_nodes(
+        cls,
+        sanitized_files: Dict[Any, List[str]],
+        fixes: Dict[str, Any],
+        change_summary: Dict[str, bool],
+    ) -> None:
+        """
+        Nodes that share their coordinates and tags describe the same place, so
+        they are collapsed into the first one to appear. Every reference to a
+        collapsed node is repointed at the survivor.
+        """
+        node_paths = sanitized_files.get("nodes", [])
+        if not node_paths:
+            return
+
+        survivors: Dict[str, str] = {}
+        collapsed: Dict[str, str] = {}
+        for path in node_paths:
+            for _, feature in cls._iter_features(path):
+                node_id = (feature.get("properties") or {}).get("_id")
+                if not isinstance(node_id, str) or not node_id:
+                    continue
+                fingerprint = cls._node_fingerprint(feature)
+                survivor_id = survivors.setdefault(fingerprint, node_id)
+                if survivor_id != node_id:
+                    collapsed[node_id] = survivor_id
+
+        if not collapsed:
+            return
+
+        change_summary["collapsed_nodes"] = True
+        for path in node_paths:
+            removed: List[Dict[str, Any]] = []
+
+            def transform(feature: Dict[str, Any], feature_index: int) -> List[Dict[str, Any]]:
+                node_id = (feature.get("properties") or {}).get("_id")
+                if node_id not in collapsed:
+                    return [feature]
+                removed.append(
+                    {
+                        "featureIndex": feature_index,
+                        "featureId": node_id,
+                        "collapsedInto": collapsed[node_id],
+                        "fixType": "duplicate_node_collapsed",
+                        "action": "removed_feature",
+                    }
+                )
+                return []
+
+            cls._stream_transform_geojson(path, transform)
+            if removed:
+                cls._fixes_entry(fixes, os.path.basename(path)).setdefault(
+                    "collapsedNodes", []
+                ).extend(removed)
+
+        cls._repoint_references(sanitized_files, collapsed, fixes)
+
+    @classmethod
+    def _repoint_references(
+        cls,
+        sanitized_files: Dict[Any, List[str]],
+        collapsed: Dict[str, str],
+        fixes: Dict[str, Any],
+    ) -> None:
+        for key, roles in (("edges", ("_u_id", "_v_id")), ("zones", ("_w_id",))):
+            for path in sanitized_files.get(key, []):
+                updated: List[Dict[str, Any]] = []
+
+                def transform(feature: Dict[str, Any], feature_index: int) -> List[Dict[str, Any]]:
+                    properties = feature.get("properties") or {}
+                    for role in roles:
+                        value = properties.get(role)
+                        if isinstance(value, str) and value in collapsed:
+                            properties[role] = collapsed[value]
+                            updated.append(
+                                cls._reference_update_log(
+                                    feature, feature_index, role, value, collapsed[value]
+                                )
+                            )
+                        elif isinstance(value, list):
+                            for index, reference_id in enumerate(value):
+                                if isinstance(reference_id, str) and reference_id in collapsed:
+                                    value[index] = collapsed[reference_id]
+                                    updated.append(
+                                        cls._reference_update_log(
+                                            feature,
+                                            feature_index,
+                                            role,
+                                            reference_id,
+                                            collapsed[reference_id],
+                                        )
+                                    )
+                    return [feature]
+
+                cls._stream_transform_geojson(path, transform)
+                if updated:
+                    cls._fixes_entry(fixes, os.path.basename(path)).setdefault(
+                        "updatedReferences", []
+                    ).extend(updated)
+
+    @classmethod
+    def _reference_update_log(
+        cls,
+        feature: Dict[str, Any],
+        feature_index: int,
+        role: str,
+        previous_id: str,
+        replacement_id: str,
+    ) -> Dict[str, Any]:
+        return {
+            "featureIndex": feature_index,
+            "featureId": cls._feature_id(feature, feature_index),
+            "property": role,
+            "previousReferenceId": previous_id,
+            "referenceId": replacement_id,
+            "fixType": "collapsed_node_reference_updated",
+            "action": "updated_feature",
+        }
+
+    @classmethod
+    def _node_fingerprint(cls, feature: Dict[str, Any]) -> str:
+        """Identity of a node's place and tags, ignoring its `_id`."""
+        properties = {
+            key: value
+            for key, value in (feature.get("properties") or {}).items()
+            if key != "_id"
+        }
+        return cls._feature_fingerprint({"properties": properties, "geometry": feature.get("geometry")})
+
+    @staticmethod
+    def _unique_node_id(node_id: str, used_ids: Any) -> str:
+        suffix = 1
+        candidate = f"{node_id}-{suffix}"
+        while candidate in used_ids:
+            suffix += 1
+            candidate = f"{node_id}-{suffix}"
+        return candidate
+
+    @classmethod
+    def _feature_fingerprint(cls, feature: Dict[str, Any]) -> str:
+        """Canonical text for a feature, so identical nodes compare equal."""
+        return json.dumps(
+            {
+                "properties": feature.get("properties") or {},
+                "geometry": feature.get("geometry") or {},
+            },
+            sort_keys=True,
+            ensure_ascii=True,
+            default=lambda value: format(value, "f") if isinstance(value, Decimal) else str(value),
+        )
+
+    @classmethod
+    def _collect_node_ids(cls, node_paths: List[str]) -> Dict[str, Any]:
+        node_ids: Dict[str, Any] = {}
+        for path in node_paths:
+            for _, feature in cls._iter_features(path):
+                node_id = (feature.get("properties") or {}).get("_id")
+                if isinstance(node_id, str) and node_id:
+                    node_ids.setdefault(node_id, cls._point_coordinates(feature))
+        return node_ids
+
+    @classmethod
+    def _add_missing_referenced_nodes(
+        cls,
+        path: str,
+        roles: Any,
+        node_ids: Dict[str, Any],
+        generated_nodes: List[Dict[str, Any]],
+    ) -> Any:
+        """
+        Rewrite ``path`` in place, creating a node for every dangling
+        reference. Returns the created and unresolvable reference logs.
+        """
+        added: List[Dict[str, Any]] = []
+        unresolved: List[Dict[str, Any]] = []
+
+        def transform(feature: Dict[str, Any], feature_index: int) -> List[Dict[str, Any]]:
+            properties = feature.get("properties") or {}
+            for role in roles:
+                references = cls._reference_coordinates(feature, role)
+                for reference_id, coordinate in references:
+                    if not isinstance(reference_id, str) or not reference_id:
+                        unresolved.append(
+                            {
+                                "featureIndex": feature_index,
+                                "featureId": cls._feature_id(feature, feature_index),
+                                "property": role,
+                                "fixType": "reference_id_missing",
+                                "action": "left_unchanged",
+                            }
+                        )
+                        continue
+                    if reference_id in node_ids:
+                        continue
+                    if coordinate is None:
+                        unresolved.append(
+                            {
+                                "featureIndex": feature_index,
+                                "featureId": cls._feature_id(feature, feature_index),
+                                "property": role,
+                                "referenceId": reference_id,
+                                "fixType": "reference_coordinate_unknown",
+                                "action": "left_unchanged",
+                            }
+                        )
+                        continue
+                    node_ids[reference_id] = coordinate
+                    generated_nodes.append(cls._node_feature(reference_id, coordinate))
+                    added.append(
+                        {
+                            "featureIndex": feature_index,
+                            "featureId": cls._feature_id(feature, feature_index),
+                            "property": role,
+                            "referenceId": reference_id,
+                            "fixType": "missing_node_created",
+                            "action": "added_node",
+                        }
+                    )
+            del properties
+            return [feature]
+
+        cls._stream_transform_geojson(path, transform)
+        return added, unresolved
+
+    @classmethod
+    def _reference_coordinates(cls, feature: Dict[str, Any], role: str) -> List[Any]:
+        """
+        Pair each reference id with the coordinate a created node would take:
+        `_u_id` / `_v_id` are the first and last vertex of the edge, and the
+        n-th `_w_id` is the n-th vertex of the zone's outer ring.
+        """
+        properties = feature.get("properties") or {}
+        geometry = feature.get("geometry") or {}
+        coordinates = geometry.get("coordinates")
+
+        if role in ("_u_id", "_v_id"):
+            if role not in properties:
+                return []
+            vertices = coordinates if cls._is_vertex_list(coordinates) else None
+            if not vertices:
+                return [(properties.get(role), None)]
+            return [(properties.get(role), vertices[0] if role == "_u_id" else vertices[-1])]
+
+        if role == "_w_id":
+            reference_ids = properties.get(role)
+            if not isinstance(reference_ids, list):
+                return []
+            vertices = cls._ring_vertices(coordinates)
+            # A closed ring repeats its first vertex; ids are per distinct
+            # vertex, so only an exact count match can be trusted for mapping.
+            if vertices and len(vertices) > 1 and vertices[0] == vertices[-1]:
+                vertices = vertices[:-1]
+            if len(vertices) != len(reference_ids):
+                vertices = []
+            return [
+                (reference_id, vertices[index] if vertices else None)
+                for index, reference_id in enumerate(reference_ids)
+            ]
+
+        return []
+
+    @classmethod
+    def _ring_vertices(cls, coordinates: Any) -> List[Any]:
+        if not isinstance(coordinates, list) or not coordinates:
+            return []
+        if cls._is_vertex_list(coordinates):
+            return coordinates
+        return cls._ring_vertices(coordinates[0])
+
+    @staticmethod
+    def _is_vertex_list(coordinates: Any) -> bool:
+        return (
+            isinstance(coordinates, list)
+            and bool(coordinates)
+            and all(OSWSanitization._is_coordinate(item) for item in coordinates)
+        )
+
+    @staticmethod
+    def _is_coordinate(value: Any) -> bool:
+        return (
+            isinstance(value, list)
+            and len(value) >= 2
+            and all(isinstance(item, (int, float, Decimal)) for item in value[:2])
+        )
+
+    @staticmethod
+    def _point_coordinates(feature: Dict[str, Any]) -> Any:
+        geometry = feature.get("geometry") or {}
+        return geometry.get("coordinates")
+
+    @staticmethod
+    def _node_feature(node_id: str, coordinate: Any) -> Dict[str, Any]:
+        return {
+            "type": "Feature",
+            "properties": {"_id": node_id},
+            "geometry": {"type": "Point", "coordinates": list(coordinate)},
+        }
+
+    @staticmethod
+    def _fixes_entry(fixes: Dict[str, Any], filename: str) -> Dict[str, Any]:
+        for entry in fixes["files"]:
+            if entry["filename"] == filename:
+                return entry
+        entry = {"filename": filename}
+        fixes["files"].append(entry)
+        return entry
+
+    @classmethod
     def _sanitize_geojson_file(
         cls,
         source_path: str,
         target_path: str,
         config: SanitizationConfig,
-        generated_nodes: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         file_metadata = {
             "filename": os.path.basename(source_path),
             "removedTags": [],
             "precisionUpdates": [],
-            "removedEdges": [],
-            "splitEdges": [],
-            "addedNodes": [],
         }
 
         try:
             try:
-                cls._stream_sanitize_geojson(source_path, target_path, file_metadata, config, generated_nodes)
+                cls._stream_sanitize_geojson(source_path, target_path, file_metadata, config)
             except (UnicodeDecodeError, ijson.JSONError):
                 # Fallback for non-UTF-8 encodings (e.g. cp1252) or files ijson
                 # cannot stream (e.g. literal NaN tokens). Pay the memory cost
@@ -234,10 +816,7 @@ class OSWSanitization:
                 # streamed content is truncated and fully rewritten.
                 file_metadata["removedTags"].clear()
                 file_metadata["precisionUpdates"].clear()
-                file_metadata["removedEdges"].clear()
-                file_metadata["splitEdges"].clear()
-                file_metadata["addedNodes"].clear()
-                cls._inmemory_sanitize_geojson(source_path, target_path, file_metadata, config, generated_nodes)
+                cls._inmemory_sanitize_geojson(source_path, target_path, file_metadata, config)
         except DatasetValidationError as exc:
             # Prefix the offending filename so the failure message identifies
             # exactly where the invalid value lives.
@@ -253,7 +832,6 @@ class OSWSanitization:
         target_path: str,
         file_metadata: Dict[str, Any],
         config: SanitizationConfig,
-        generated_nodes: List[Dict[str, Any]],
     ) -> None:
         """
         Stream-parse the input geojson and stream-write the sanitized output so
@@ -295,14 +873,11 @@ class OSWSanitization:
 
                     for prefix, event, value in events:
                         if event == "end_array":
-                            if cls._dataset_key_for_filename(file_metadata["filename"]) == "nodes":
-                                cls._write_generated_nodes(generated_nodes, file_metadata, sanitized_geojson, first_feature)
-                                first_feature = first_feature and not generated_nodes
                             break
                         feature = cls._build_value_from_events(events, prefix, event, value)
                         feature_index += 1
                         sanitized_features = cls._sanitize_feature(
-                            feature, feature_index, file_metadata, config, generated_nodes
+                            feature, feature_index, file_metadata, config
                         )
 
                         for sanitized_feature in sanitized_features:
@@ -361,7 +936,9 @@ class OSWSanitization:
                     {
                         "featureIndex": feature_index,
                         "tag": tag,
-                        "value": value,
+                        # A bare NaN token would make fixes.json unparseable
+                        # by strict JSON readers, so it is logged as text.
+                        "value": cls._loggable_value(value),
                     }
                 )
                 continue
@@ -392,16 +969,14 @@ class OSWSanitization:
         target_path: str,
         file_metadata: Dict[str, Any],
         config: SanitizationConfig,
-        generated_nodes: List[Dict[str, Any]],
     ) -> None:
         payload = cls._load_geojson_payload(source_path)
         features = payload.get("features", [])
         sanitized_features = []
         for feature_index, feature in enumerate(features):
-            sanitized_features.extend(cls._sanitize_feature(feature, feature_index, file_metadata, config, generated_nodes))
-        if cls._dataset_key_for_filename(file_metadata["filename"]) == "nodes":
-            sanitized_features.extend(generated_nodes)
-            file_metadata["addedNodes"].extend(cls._generated_node_logs(generated_nodes))
+            sanitized_features.extend(
+                cls._sanitize_feature(feature, feature_index, file_metadata, config)
+            )
         payload["features"] = sanitized_features
         with open(target_path, "w", encoding="utf-8") as sanitized_geojson:
             cls._stream_json_with_decimal(payload, sanitized_geojson)
@@ -414,23 +989,9 @@ class OSWSanitization:
         feature_index: int,
         file_metadata: Dict[str, Any],
         config: SanitizationConfig,
-        generated_nodes: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
         cls._sanitize_feature_inplace(feature, feature_index, file_metadata, config)
-        if cls._should_remove_zero_length_edge(feature, file_metadata["filename"], config):
-            coordinates = feature.get("geometry", {}).get("coordinates", [])
-            file_metadata["removedEdges"].append(
-                {
-                    "featureIndex": feature_index,
-                    "featureId": cls._feature_id(feature, feature_index),
-                    "fixType": "zero_length_edge_removed",
-                    "actualLength": cls._line_length(coordinates),
-                    "allowZeroLengthLines": config.allow_zero_length_lines,
-                    "action": "removed_feature",
-                }
-            )
-            return []
-        return cls._split_oversized_edge(feature, feature_index, file_metadata, config, generated_nodes)
+        return [feature]
 
     @classmethod
     def _sanitize_coordinates(
@@ -457,7 +1018,7 @@ class OSWSanitization:
                     f"({cls._describe_non_finite(coordinates)}) at {coordinate_path}"
                 )
             normalized, changed, original_text, updated_text = cls._normalize_coordinate(
-                float(coordinates), config.coordinate_precision
+                float(coordinates), config.coordinate_precision, config.coordinate_rounding
             )
             if changed:
                 precision_updates.append(
@@ -467,6 +1028,7 @@ class OSWSanitization:
                         "original": original_text,
                         "updated": updated_text,
                         "precision": config.coordinate_precision,
+                        "rounding": config.coordinate_rounding,
                     }
                 )
             return normalized
@@ -474,19 +1036,25 @@ class OSWSanitization:
         return coordinates
 
     @classmethod
-    def _normalize_coordinate(cls, value: float, precision: int = 7) -> Any:
+    def _normalize_coordinate(
+        cls, value: float, precision: int = 7, rounding: str = ROUND
+    ) -> Any:
         decimal_value = Decimal(str(value))
         original_text = format(decimal_value, "f")
         original_fraction = original_text.partition(".")[2]
 
         # Coordinates within the configured precision keep their original
         # precision; never pad with trailing zeros. Only longer fractions are
-        # truncated down to bound file size.
+        # shortened, to bound file size: rounded to the nearest value with
+        # halves away from zero, or truncated toward zero.
         if len(original_fraction) <= precision:
             return decimal_value, False, original_text, original_text
 
-        truncated_decimal = decimal_value.quantize(Decimal(1).scaleb(-precision), rounding=ROUND_DOWN)
-        normalized_decimal = cls._strip_trailing_zeros(truncated_decimal)
+        shortened_decimal = decimal_value.quantize(
+            Decimal(1).scaleb(-precision),
+            rounding=ROUND_HALF_UP if rounding == ROUND else ROUND_DOWN,
+        )
+        normalized_decimal = cls._strip_trailing_zeros(shortened_decimal)
         updated_text = format(normalized_decimal, "f")
         return normalized_decimal, True, original_text, updated_text
 
@@ -497,187 +1065,11 @@ class OSWSanitization:
             text = text.rstrip("0").rstrip(".")
         return Decimal(text)
 
-    @classmethod
-    def _split_oversized_edge(
-        cls,
-        feature: Dict[str, Any],
-        feature_index: int,
-        file_metadata: Dict[str, Any],
-        config: SanitizationConfig,
-        generated_nodes: List[Dict[str, Any]],
-    ) -> List[Dict[str, Any]]:
-        if cls._dataset_key_for_filename(file_metadata["filename"]) != "edges":
-            return [feature]
-
-        geometry = feature.get("geometry") or {}
-        if geometry.get("type") != "LineString":
-            return [feature]
-
-        coordinates = geometry.get("coordinates")
-        if not isinstance(coordinates, list) or len(coordinates) <= config.max_geometry_vertices:
-            return [feature]
-
-        split_features = []
-        split_node_ids = []
-        start_index = 0
-        part_number = 1
-        original_id = cls._feature_id(feature, feature_index)
-        while start_index < len(coordinates) - 1:
-            end_index = min(start_index + config.max_geometry_vertices, len(coordinates))
-            part = copy.deepcopy(feature)
-            part["geometry"]["coordinates"] = coordinates[start_index:end_index]
-            cls._set_split_feature_id(part, original_id, part_number)
-            split_features.append(part)
-            if end_index == len(coordinates):
-                break
-            split_node_id = f"{original_id}-split-node-{part_number}"
-            split_node_ids.append(split_node_id)
-            generated_nodes.append(cls._generated_node_feature(split_node_id, coordinates[end_index - 1]))
-            start_index = end_index - 1
-            part_number += 1
-
-        cls._set_split_endpoint_ids(split_features, feature, split_node_ids)
-
-        file_metadata["splitEdges"].append(
-            {
-                "featureIndex": feature_index,
-                "featureId": original_id,
-                "fixType": "oversized_edge_split",
-                "originalVertexCount": len(coordinates),
-                "maxVertexCount": config.max_geometry_vertices,
-                "splitCount": len(split_features),
-                "generatedNodeIds": split_node_ids,
-                "generatedFeatureIds": [
-                    cls._feature_id(split_feature, feature_index)
-                    for split_feature in split_features
-                ],
-            }
-        )
-        return split_features
-
-    @classmethod
-    def _should_remove_zero_length_edge(
-        cls, feature: Dict[str, Any], filename: str, config: SanitizationConfig
-    ) -> bool:
-        if config.allow_zero_length_lines:
-            return False
-        if cls._dataset_key_for_filename(filename) != "edges":
-            return False
-        geometry = feature.get("geometry") or {}
-        if geometry.get("type") != "LineString":
-            return False
-        coordinates = geometry.get("coordinates")
-        if not isinstance(coordinates, list) or len(coordinates) < 2:
-            return False
-        return cls._line_length(coordinates) <= 0
-
-    @staticmethod
-    def _line_length(coordinates: Any) -> float:
-        if not isinstance(coordinates, list) or len(coordinates) < 2:
-            return 0.0
-
-        total = 0.0
-        previous = None
-        for coordinate in coordinates:
-            if not OSWSanitization._is_coordinate_pair(coordinate):
-                previous = None
-                continue
-            current = (float(coordinate[0]), float(coordinate[1]))
-            if previous is not None:
-                total += math.dist(previous, current)
-            previous = current
-        return total
-
-    @staticmethod
-    def _is_coordinate_pair(value: Any) -> bool:
-        return (
-            isinstance(value, list)
-            and len(value) >= 2
-            and isinstance(value[0], (int, float, Decimal))
-            and isinstance(value[1], (int, float, Decimal))
-        )
-
     @staticmethod
     def _feature_id(feature: Dict[str, Any], feature_index: int) -> Any:
         properties = feature.get("properties") or {}
         feature_id = properties.get("_id", feature.get("id", feature_index))
         return feature_index if feature_id in (None, "") else feature_id
-
-    @staticmethod
-    def _set_split_feature_id(feature: Dict[str, Any], original_id: Any, part_number: int) -> None:
-        split_id = f"{original_id}-part-{part_number}"
-        properties = feature.setdefault("properties", {})
-        if "_id" in properties:
-            properties["_id"] = split_id
-        if "id" in feature:
-            feature["id"] = split_id
-
-    @staticmethod
-    def _set_split_endpoint_ids(
-        split_features: List[Dict[str, Any]],
-        original_feature: Dict[str, Any],
-        split_node_ids: List[str],
-    ) -> None:
-        original_properties = original_feature.get("properties") or {}
-        if "_u_id" not in original_properties and "_v_id" not in original_properties:
-            return
-
-        original_u_id = original_properties.get("_u_id")
-        original_v_id = original_properties.get("_v_id")
-        for index, split_feature in enumerate(split_features):
-            properties = split_feature.setdefault("properties", {})
-            if "_u_id" in original_properties:
-                properties["_u_id"] = original_u_id if index == 0 else split_node_ids[index - 1]
-            if "_v_id" in original_properties:
-                properties["_v_id"] = original_v_id if index == len(split_features) - 1 else split_node_ids[index]
-
-    @staticmethod
-    def _generated_node_feature(node_id: str, coordinate: Any) -> Dict[str, Any]:
-        return {
-            "type": "Feature",
-            "properties": {"_id": node_id},
-            "geometry": {
-                "type": "Point",
-                "coordinates": copy.deepcopy(coordinate),
-            },
-        }
-
-    @classmethod
-    def _write_generated_nodes(
-        cls,
-        generated_nodes: List[Dict[str, Any]],
-        file_metadata: Dict[str, Any],
-        file_handle,
-        first_feature: bool,
-    ) -> None:
-        for generated_node in generated_nodes:
-            if not first_feature:
-                file_handle.write(",")
-            first_feature = False
-            cls._stream_json_with_decimal(generated_node, file_handle)
-        file_metadata["addedNodes"].extend(cls._generated_node_logs(generated_nodes))
-
-    @classmethod
-    def _write_generated_nodes_file(cls, nodes_path: str, generated_nodes: List[Dict[str, Any]]) -> None:
-        with open(nodes_path, "w", encoding="utf-8") as nodes_file:
-            cls._stream_json_with_decimal(
-                {
-                    "type": "FeatureCollection",
-                    "features": generated_nodes,
-                },
-                nodes_file,
-            )
-
-    @staticmethod
-    def _generated_node_logs(generated_nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        return [
-            {
-                "featureId": node["properties"]["_id"],
-                "fixType": "split_node_added",
-                "action": "added_feature",
-            }
-            for node in generated_nodes
-        ]
 
     @classmethod
     def _should_remove_value(cls, value: Any) -> bool:
@@ -686,6 +1078,12 @@ class OSWSanitization:
         if isinstance(value, float) and math.isnan(value):
             return True
         return False
+
+    @classmethod
+    def _loggable_value(cls, value: Any) -> Any:
+        if isinstance(value, float) and not math.isfinite(value):
+            return cls._describe_non_finite(value)
+        return value
 
     @staticmethod
     def _describe_non_finite(value: float) -> str:
@@ -703,6 +1101,12 @@ class OSWSanitization:
         return extraction_dir
 
     @staticmethod
+    def _create_zip_from_files(zip_path: str, file_paths: List[str]) -> None:
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zip_file:
+            for file_path in file_paths:
+                zip_file.write(file_path, os.path.basename(file_path))
+
+    @staticmethod
     def _create_zip_from_directory(source_dir: str, zip_path: str) -> None:
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zip_file:
             for current_root, _, files in os.walk(source_dir):
@@ -716,9 +1120,10 @@ class OSWSanitization:
         removed_values = change_summary["removed_values"]
         precision_updates = change_summary["precision_updates"]
         other_updates = (
-            change_summary.get("removed_edges", False)
-            or change_summary.get("split_edges", False)
-            or change_summary.get("removed_files", False)
+            change_summary.get("removed_files", False)
+            or change_summary.get("added_nodes", False)
+            or change_summary.get("updated_nodes", False)
+            or change_summary.get("collapsed_nodes", False)
         )
         if other_updates:
             return "Dataset was sanitized for OSW compliance."
@@ -748,29 +1153,116 @@ class OSWSanitization:
 
     @classmethod
     def _dataset_key_for_filename(cls, filename: str) -> Any:
-        lower_name = filename.lower()
-        for dataset_key in cls.OSW_DATASET_KEYS:
-            if (
-                lower_name == f"{dataset_key}.geojson"
-                or lower_name == f"{dataset_key}.osw.geojson"
-                or lower_name.endswith(f".{dataset_key}.geojson")
-                or lower_name.endswith(f".{dataset_key}.osw.geojson")
-            ):
-                return dataset_key
-        return None
+        return dataset_key_for_filename(filename)
 
     @classmethod
     def _filename_sort_key(cls, filename: str) -> Any:
         dataset_key = cls._dataset_key_for_filename(filename)
-        dataset_order = {
-            "edges": 0,
-            "lines": 1,
-            "nodes": 2,
-            "points": 3,
-            "polygons": 4,
-            "zones": 5,
-        }
+        dataset_order = {key: order for order, key in enumerate(cls.OSW_DATASET_KEYS)}
         return (dataset_order.get(dataset_key, 99), filename)
+
+    @classmethod
+    def _iter_features(cls, path: str) -> Any:
+        """
+        Yield ``(index, feature)`` from a sanitized geojson without holding the
+        whole FeatureCollection in memory. Numbers stay Decimal so coordinate
+        text round-trips unchanged.
+        """
+        with open(path, "rb") as source_file:
+            events = iter(ijson.parse(source_file))
+            feature_index = -1
+            for prefix, event, value in events:
+                if event == "start_array" and prefix == "features":
+                    for prefix, event, value in events:
+                        if event == "end_array":
+                            return
+                        feature_index += 1
+                        yield feature_index, cls._build_value_from_events(
+                            events, prefix, event, value
+                        )
+                    return
+
+    @classmethod
+    def _stream_transform_geojson(
+        cls, path: str, transform: Any, extra_features: Optional[List[Dict[str, Any]]] = None
+    ) -> None:
+        """
+        Rewrite ``path`` feature by feature through ``transform``, which
+        returns the features to keep, then append ``extra_features``. The
+        output is staged next to the source and swapped in, so a failure
+        mid-stream leaves the original intact.
+        """
+        staged_path = f"{path}.sanitizing"
+        with open(path, "rb") as source_file, open(
+            staged_path, "w", encoding="utf-8"
+        ) as target_file:
+            events = iter(ijson.parse(source_file))
+            target_file.write("{")
+
+            prefix, event, value = next(events)
+            if event != "start_map":
+                raise ijson.JSONError("Top-level geojson is not an object")
+
+            first_top_key = True
+            feature_index = -1
+            for prefix, event, value in events:
+                if event == "end_map" and prefix == "":
+                    break
+                if event != "map_key" or prefix != "":
+                    raise ijson.JSONError(f"Unexpected event at root: {event}")
+
+                key = value
+                if not first_top_key:
+                    target_file.write(",")
+                first_top_key = False
+                target_file.write(json.dumps(key, ensure_ascii=True))
+                target_file.write(":")
+
+                if key == "features":
+                    if next(events)[1] != "start_array":
+                        raise ijson.JSONError("'features' is not an array")
+                    target_file.write("[")
+                    first_feature = True
+                    for prefix, event, value in events:
+                        if event == "end_array":
+                            break
+                        feature = cls._build_value_from_events(events, prefix, event, value)
+                        feature_index += 1
+                        for transformed in transform(feature, feature_index):
+                            if not first_feature:
+                                target_file.write(",")
+                            first_feature = False
+                            cls._stream_json_with_decimal(transformed, target_file)
+                        del feature
+                    for extra_feature in extra_features or []:
+                        if not first_feature:
+                            target_file.write(",")
+                        first_feature = False
+                        cls._stream_json_with_decimal(extra_feature, target_file)
+                    target_file.write("]")
+                else:
+                    prefix, event, value = next(events)
+                    built = cls._build_value_from_events(events, prefix, event, value)
+                    cls._stream_json_with_decimal(built, target_file)
+                    del built
+
+            target_file.write("}")
+
+        os.replace(staged_path, path)
+        gc.collect()
+
+    @classmethod
+    def _append_features(cls, path: str, features: List[Dict[str, Any]]) -> None:
+        cls._stream_transform_geojson(
+            path, lambda feature, index: [feature], extra_features=features
+        )
+
+    @classmethod
+    def _write_feature_collection(cls, path: str, features: List[Dict[str, Any]]) -> None:
+        with open(path, "w", encoding="utf-8") as target_file:
+            cls._stream_json_with_decimal(
+                {"type": "FeatureCollection", "features": features}, target_file
+            )
 
     @classmethod
     def _load_geojson_payload(cls, source_path: str) -> Dict[str, Any]:
