@@ -1,0 +1,81 @@
+{
+  "$schema": "https://sidewalks.washington.edu/opensidewalks/0.3/schema.json",
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "_id": "edge-1",
+        "_u_id": "node-1",
+        "_v_id": "node-2",
+        "highway": "footway",
+        "footway": "sidewalk",
+        "surface": "concrete",
+        "width": 1.8
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -122.3128411,
+            47.6567214
+          ],
+          [
+            -122.3121904,
+            47.6567198
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "_id": "edge-2",
+        "_u_id": "node-2",
+        "_v_id": "node-3",
+        "highway": "footway",
+        "footway": "crossing",
+        "crossing:markings": "dashes",
+        "width": 3.0
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -122.3121904,
+            47.6567198
+          ],
+          [
+            -122.3121887,
+            47.6572461
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "_id": "edge-3",
+        "_u_id": "node-3",
+        "_v_id": "node-4",
+        "highway": "footway",
+        "footway": "sidewalk",
+        "surface": "asphalt",
+        "incline": 0.021
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -122.3121887,
+            47.6572461
+          ],
+          [
+            -122.3115312,
+            47.6572477
+          ]
+        ]
+      }
+    }
+  ]
+}
