@@ -22,17 +22,16 @@ change it made:
    but meaningful values (`0`, `false`, `""`) are kept.
 3. **Shortens coordinates** to a configurable precision, by rounding (default)
    or truncating.
-4. **Creates missing nodes** for every `_u_id` / `_v_id` / `_w_id` that no node
+4. **Splits oversized geometry** — lines and polygon rings carrying more
+   vertices than the limit are broken into consecutive parts within it.
+5. **Creates missing nodes** for every `_u_id` / `_v_id` / `_w_id` that no node
    declares.
-5. **Enforces unique node `_id`s** — identical repeats dropped, conflicting ones
+6. **Enforces unique node `_id`s** — identical repeats dropped, conflicting ones
    re-ided.
-6. **Collapses duplicate nodes** sharing coordinates and tags, repointing
+7. **Collapses duplicate nodes** sharing coordinates and tags, repointing
    references at the survivor.
-7. **Verifies the graph is intact**, then **validates the result** with
+8. **Verifies the graph is intact**, then **validates the result** with
    `python-osw-validation` and bundles everything into `osw_data.zip`.
-
-Geometry splitting is intentionally out of scope: features are never split,
-regardless of vertex count.
 
 ## Installation
 
@@ -97,6 +96,7 @@ print(result["fixes_json"])
 |---|---:|---|
 | `coordinate_precision` | `7` | Maximum decimal places retained for coordinate values. |
 | `coordinate_rounding` | `"round"` | How a too-long coordinate is shortened: `"round"` to the nearest value, halves away from zero, or `"truncate"` toward zero. |
+| `max_geometry_vertices` | `2000` | Lines and polygon rings carrying more vertices than this are split into parts within the limit. |
 | `validate_output` | `True` | Validate the sanitized dataset and publish `osw_data.zip`. Set `False` to sanitize without judging the result against the OSW schema. |
 
 The configuration names match the OSW formatter and validator packages where
@@ -170,6 +170,40 @@ Rounding moves a point by at most half a unit of the last digit and has no
 directional bias; truncation always moves toward zero, so it biases a dataset
 slightly. Either way a coordinate can shift, which is why an edge endpoint can
 end up marginally off its node — see [Graph Verification](#graph-verification).
+
+## Geometry Vertex Limit
+
+Features in `edges`, `lines`, `polygons`, and `zones` are held to
+`max_geometry_vertices`, counted the way the OSW validator counts: every
+LineString coordinate, and every polygon ring vertex except the repeated
+closing one. A feature over the limit is split into consecutive parts, each
+`<id>-part-<n>`, and logged under `splitGeometries`.
+
+- **Lines** are cut into runs, with consecutive parts sharing the vertex they
+  were cut at, so the line stays continuous and no vertex is lost. For edges,
+  each cut becomes a `<id>-split-node-<n>` and the parts' `_u_id` / `_v_id` are
+  rewired through it; the nodes themselves are materialized by the reference
+  pass at the coordinates those ids imply.
+- **Polygon rings** are cut into runs, each closed back on itself into its own
+  ring, each keeping at least three vertices.
+- A polygon with **interior rings** has no split that carries its holes, so it
+  is left as it is and logged as `oversized_geometry_not_split`.
+
+Parts are sized evenly rather than packed to the limit — 2500 vertices at a
+limit of 2000 becomes 1251 + 1250, not 2000 + 501. Packing leaves a short tail,
+and a few vertices off a smooth curve collapse into a degenerate sliver once
+the coordinates are rounded.
+
+Two things to know about splitting polygons:
+
+- Closing each ring chunk cuts across the polygon, which reproduces the
+  original area only where the ring is convex. A concave ring's parts tile it
+  approximately, so treat this as a way to satisfy the vertex limit rather than
+  an exact partition.
+- A limit small enough that a part spans less ground than `coordinate_precision`
+  resolves will still produce degenerate rings, which the validator then
+  rejects as invalid geometry. This does not arise at the default limit; it
+  needs a limit orders of magnitude smaller on densely sampled curves.
 
 ## Node Topology
 
@@ -255,8 +289,9 @@ dataset, so `updated_dataset_zip` is the sanitized dataset ZIP itself and no
 ## Output Validation
 
 Once sanitization finishes, the sanitized ZIP is handed to
-`python-osw-validation`, judged at the same `coordinate_precision` it was
-sanitized with.
+`python-osw-validation`, configured from the same settings that produced it —
+`coordinate_precision` and `max_geometry_vertices` are passed through, so the
+output is judged by the limits it was sanitized to.
 
 Either outcome publishes the same three artifacts; what changes is the result
 and what `validation_issues.json` holds:
@@ -296,6 +331,7 @@ Per-file entries carry only the keys that apply:
 | `reassignedNodeIds` | a repeated `_id` on a differing node was re-ided |
 | `collapsedNodes` | duplicate nodes were collapsed |
 | `updatedReferences` | a reference followed a collapsed node |
+| `splitGeometries` | a feature exceeded the vertex limit |
 
 Alongside them, `removedFiles` lists dropped files and `verification` reports
 the graph check.

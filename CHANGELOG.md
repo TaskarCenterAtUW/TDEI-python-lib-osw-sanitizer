@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.1 - 2026-08-12
+
+- Added configurable `max_geometry_vertices`, default `2000`, matching the OSW validator. Line and polygon features in `edges`, `lines`, `polygons`, and `zones` carrying more vertices are split into consecutive `<id>-part-<n>` parts within the limit.
+- Added geometry splitting behavior:
+  - Cutting lines into runs that share the vertex they were cut at, so no vertex is lost.
+  - Turning each cut in an edge into a `<id>-split-node-<n>`, rewiring `_u_id` and `_v_id` through it, with the nodes materialized by the reference pass at the coordinates those ids imply.
+  - Cutting polygon rings into runs, each closed back on itself into its own ring of at least three vertices.
+  - Sizing parts evenly rather than packing them to the limit, so 2500 vertices at a limit of 2000 becomes 1251 + 1250. Packing leaves a short tail, and a few vertices off a smooth curve collapse into a degenerate sliver once coordinates are rounded.
+  - Leaving a polygon with interior rings unsplit, since no split carries its holes, and reporting it instead.
+  - Counting vertices the way the validator counts them: every LineString coordinate, and every ring vertex except the repeated closing one.
+- Added `fixes.json` reporting for split geometries under `splitGeometries`, with `oversized_geometry_split` and `oversized_geometry_not_split` fix types.
+- Added `DEFAULT_MAX_GEOMETRY_VERTICES` to the package API and a `max_geometry_vertices` constructor argument on `OSWSanitization`.
+- Added an `oversized_geometry` test dataset, a 2500-vertex edge and a 2500-vertex ring, both split at the default limit.
+- Updated output validation to run with the sanitizer's own settings rather than `coordinate_precision` alone, passing `max_geometry_vertices` through and allowing zero-length lines, so output is judged by the limits that produced it.
+- Fixed a `nodes.geojson` created for a dataset that arrived without one carrying no `$schema`, which the validator rejected. It now inherits the `$schema` the dataset's own files declare.
+
 ## 0.2.0 - 2026-08-06
 
 Configuration is now code-only, geometry splitting and zero-length-edge removal
