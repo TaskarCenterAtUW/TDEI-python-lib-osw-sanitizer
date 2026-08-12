@@ -12,6 +12,7 @@ import python_osw_validation as validator
 
 from osw_sanitizer import (
     COORDINATE_ROUNDING_MODES,
+    DEFAULT_MAX_GEOMETRY_VERTICES,
     DEFAULT_VALIDATE_OUTPUT,
     SanitizedDatasetValidationError,
     format_issues,
@@ -270,6 +271,205 @@ class TestOSWSanitization(unittest.TestCase):
             SanitizationConfig(coordinate_rounding="nearest")
         with self.assertRaises(TypeError):
             SanitizationConfig(coordinate_rounding=1)
+
+    def test_oversized_line_is_split_and_endpoints_are_rewired(self):
+        edges = self._feature_collection(
+            properties={"_id": "e1", "_u_id": "n-start", "_v_id": "n-end"},
+            coordinates=self._line_coordinates(7),
+            geometry_type="LineString",
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_zip = os.path.join(temp_dir, "oversized.zip")
+            self._write_zip(input_zip, {"edges.geojson": edges})
+
+            result = OSWSanitization(
+                input_path=input_zip,
+                output_dir=os.path.join(temp_dir, "output"),
+                max_geometry_vertices=3,
+                validate_output=False,
+            ).sanitize()
+
+            sanitized = self._read_geojson_from_zip(result.updated_dataset_zip, "edges.geojson")
+            parts = sanitized["features"]
+            self.assertEqual([f["properties"]["_id"] for f in parts], ["e1-part-1", "e1-part-2", "e1-part-3"])
+            for part in parts:
+                with self.subTest(part=part["properties"]["_id"]):
+                    self.assertLessEqual(len(part["geometry"]["coordinates"]), 3)
+            # Every original vertex survives, counting the shared cuts once.
+            rebuilt = parts[0]["geometry"]["coordinates"]
+            for part in parts[1:]:
+                rebuilt = rebuilt + part["geometry"]["coordinates"][1:]
+            self.assertEqual(rebuilt, self._line_coordinates(7))
+
+            # Parts share a boundary vertex, so the line stays continuous.
+            for left, right in zip(parts, parts[1:]):
+                self.assertEqual(
+                    left["geometry"]["coordinates"][-1], right["geometry"]["coordinates"][0]
+                )
+
+            # Endpoints are rewired through generated split nodes.
+            self.assertEqual(parts[0]["properties"]["_u_id"], "n-start")
+            self.assertEqual(parts[-1]["properties"]["_v_id"], "n-end")
+            self.assertEqual(parts[0]["properties"]["_v_id"], parts[1]["properties"]["_u_id"])
+            self.assertEqual(parts[1]["properties"]["_v_id"], parts[2]["properties"]["_u_id"])
+
+    def test_split_line_nodes_are_created_at_the_cut(self):
+        edges = self._feature_collection(
+            properties={"_id": "e1", "_u_id": "n-start", "_v_id": "n-end"},
+            coordinates=self._line_coordinates(5),
+            geometry_type="LineString",
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_zip = os.path.join(temp_dir, "cut.zip")
+            self._write_zip(input_zip, {"edges.geojson": edges})
+
+            result = OSWSanitization(
+                input_path=input_zip,
+                output_dir=os.path.join(temp_dir, "output"),
+                max_geometry_vertices=3,
+                validate_output=False,
+            ).sanitize()
+
+            edges_out = self._read_geojson_from_zip(result.updated_dataset_zip, "edges.geojson")
+            nodes_out = self._read_geojson_from_zip(result.updated_dataset_zip, "nodes.geojson")
+            nodes = {
+                feature["properties"]["_id"]: feature["geometry"]["coordinates"]
+                for feature in nodes_out["features"]
+            }
+
+            # Every endpoint of every part resolves to a node at that vertex.
+            for part in edges_out["features"]:
+                coordinates = part["geometry"]["coordinates"]
+                self.assertEqual(nodes[part["properties"]["_u_id"]], coordinates[0])
+                self.assertEqual(nodes[part["properties"]["_v_id"]], coordinates[-1])
+
+    def test_oversized_polygon_is_split_into_closed_rings(self):
+        ring = [[index, index * 0.01] for index in range(6)]
+        polygons = self._feature_collection(
+            properties={"_id": "p1"},
+            coordinates=[ring + [ring[0]]],
+            geometry_type="Polygon",
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_zip = os.path.join(temp_dir, "polygon.zip")
+            self._write_zip(input_zip, {"polygons.geojson": polygons})
+
+            result = OSWSanitization(
+                input_path=input_zip,
+                output_dir=os.path.join(temp_dir, "output"),
+                max_geometry_vertices=4,
+                validate_output=False,
+            ).sanitize()
+
+            sanitized = self._read_geojson_from_zip(result.updated_dataset_zip, "polygons.geojson")
+            parts = sanitized["features"]
+            self.assertGreater(len(parts), 1)
+            for part in parts:
+                coordinates = part["geometry"]["coordinates"][0]
+                with self.subTest(part=part["properties"]["_id"]):
+                    self.assertEqual(coordinates[0], coordinates[-1], "ring must close")
+                    self.assertLessEqual(len(coordinates) - 1, 4)
+                    self.assertGreaterEqual(len(coordinates) - 1, 3)
+
+    def test_geometry_at_the_limit_is_left_alone(self):
+        edges = self._feature_collection(
+            properties={"_id": "e1", "_u_id": "n1", "_v_id": "n2"},
+            coordinates=self._line_coordinates(3),
+            geometry_type="LineString",
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_zip = os.path.join(temp_dir, "atlimit.zip")
+            self._write_zip(input_zip, {"edges.geojson": edges})
+
+            result = OSWSanitization(
+                input_path=input_zip,
+                output_dir=os.path.join(temp_dir, "output"),
+                max_geometry_vertices=3,
+                validate_output=False,
+            ).sanitize()
+
+            sanitized = self._read_geojson_from_zip(result.updated_dataset_zip, "edges.geojson")
+            self.assertEqual(len(sanitized["features"]), 1)
+            self.assertEqual(sanitized["features"][0]["properties"]["_id"], "e1")
+
+    def test_polygon_with_holes_is_reported_rather_than_split(self):
+        outer = [[index, 0] for index in range(6)]
+        hole = [[1, 0.1], [2, 0.1], [2, 0.2], [1, 0.1]]
+        polygons = self._feature_collection(
+            properties={"_id": "p1"},
+            coordinates=[outer + [outer[0]], hole],
+            geometry_type="Polygon",
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_zip = os.path.join(temp_dir, "holes.zip")
+            self._write_zip(input_zip, {"polygons.geojson": polygons})
+
+            result = OSWSanitization(
+                input_path=input_zip,
+                output_dir=os.path.join(temp_dir, "output"),
+                max_geometry_vertices=4,
+                validate_output=False,
+            ).sanitize()
+
+            sanitized = self._read_geojson_from_zip(result.updated_dataset_zip, "polygons.geojson")
+            self.assertEqual(len(sanitized["features"]), 1)
+            with open(result.fixes_json, "r", encoding="utf-8") as fixes_file:
+                fixes = json.load(fixes_file)
+            self.assertEqual(
+                fixes["files"][0]["splitGeometries"][0]["fixType"],
+                "oversized_geometry_not_split",
+            )
+
+    def test_points_are_never_split(self):
+        points = self._feature_collection(properties={"_id": "p1"}, coordinates=[-122.1, 47.1])
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_zip = os.path.join(temp_dir, "points.zip")
+            self._write_zip(input_zip, {"points.geojson": points})
+
+            result = OSWSanitization(
+                input_path=input_zip,
+                output_dir=os.path.join(temp_dir, "output"),
+                max_geometry_vertices=2,
+                validate_output=False,
+            ).sanitize()
+
+            sanitized = self._read_geojson_from_zip(result.updated_dataset_zip, "points.geojson")
+            self.assertEqual(len(sanitized["features"]), 1)
+
+    def test_max_geometry_vertices_defaults_and_validation(self):
+        self.assertEqual(SanitizationConfig().max_geometry_vertices, 2000)
+        self.assertEqual(DEFAULT_MAX_GEOMETRY_VERTICES, 2000)
+        self.assertEqual(
+            OSWSanitization(max_geometry_vertices=500).config.max_geometry_vertices, 500
+        )
+        with self.assertRaises(TypeError):
+            SanitizationConfig(max_geometry_vertices=True)
+        with self.assertRaises(ValueError):
+            SanitizationConfig(max_geometry_vertices=1)
+
+    def test_vertex_counting_matches_the_validator(self):
+        # A closed ring's repeated vertex does not count, a LineString's do.
+        self.assertEqual(
+            OSWSanitization._geometry_vertex_count(
+                {"type": "LineString", "coordinates": [[0, 0], [1, 1], [2, 2]]}
+            ),
+            3,
+        )
+        self.assertEqual(
+            OSWSanitization._geometry_vertex_count(
+                {"type": "Polygon", "coordinates": [[[0, 0], [1, 1], [2, 2], [0, 0]]]}
+            ),
+            3,
+        )
+        self.assertEqual(
+            OSWSanitization._geometry_vertex_count({"type": "Point", "coordinates": [0, 0]}), 0
+        )
 
     def test_coordinates_within_precision_are_untouched(self):
         payload = self._feature_collection(properties={"_id": "n1"}, coordinates=[-122.5, 47.0])
@@ -776,6 +976,7 @@ class TestOSWSanitization(unittest.TestCase):
             "misplaced_references": (False, "does not match node"),
             "rounding_modes": (True, "Coordinates were standardized for consistency."),
             "null_and_nan_tags": (True, "Invalid or empty values were removed from the dataset."),
+            "oversized_geometry": (True, "Dataset was sanitized for OSW compliance."),
             "cleanup": (True, "Dataset was sanitized for OSW compliance."),
         }
 
@@ -1226,6 +1427,52 @@ class TestOSWSanitization(unittest.TestCase):
         self.assertTrue(DEFAULT_VALIDATE_OUTPUT)
         with self.assertRaises(TypeError):
             SanitizationConfig(validate_output="yes")
+
+    def test_oversized_geometry_asset_splits_at_the_default_limit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = OSWSanitization(
+                input_path=str(ASSETS_DIR / "oversized_geometry.zip"),
+                output_dir=os.path.join(temp_dir, "output"),
+            ).sanitize()
+
+            self.assertTrue(result.success, result.message)
+            edges = self._read_geojson_from_zip(result.updated_dataset_zip, "edges.geojson")
+            polygons = self._read_geojson_from_zip(result.updated_dataset_zip, "polygons.geojson")
+            nodes = self._read_geojson_from_zip(result.updated_dataset_zip, "nodes.geojson")
+
+            # 2500 vertices at the default limit of 2000 becomes two evenly
+            # sized parts sharing the vertex they were cut at — not 2000 + 501,
+            # because a short tail collapses into a degenerate sliver.
+            self.assertEqual(
+                [len(f["geometry"]["coordinates"]) for f in edges["features"]], [1251, 1250]
+            )
+            self.assertEqual(
+                [len(f["geometry"]["coordinates"][0]) - 1 for f in polygons["features"]],
+                [1251, 1250],
+            )
+
+            node_ids = {f["properties"]["_id"] for f in nodes["features"]}
+            self.assertIn("edge-long-split-node-1", node_ids)
+            first, second = edges["features"]
+            self.assertEqual(first["properties"]["_v_id"], "edge-long-split-node-1")
+            self.assertEqual(second["properties"]["_u_id"], "edge-long-split-node-1")
+
+    def test_split_parts_are_evenly_sized(self):
+        """A short tail of a smooth curve degenerates once rounded."""
+        self.assertEqual(OSWSanitization._chunk_bounds(2500, 2000), [(0, 1251), (1250, 2500)])
+        self.assertEqual(OSWSanitization._chunk_bounds(7, 3), [(0, 3), (2, 5), (4, 7)])
+        for vertex_count, limit in ((2500, 2000), (2500, 500), (7, 3), (10, 4), (2001, 2000)):
+            with self.subTest(vertices=vertex_count, limit=limit):
+                bounds = OSWSanitization._chunk_bounds(vertex_count, limit)
+                sizes = [end - start for start, end in bounds]
+                self.assertTrue(all(size <= limit for size in sizes), sizes)
+                # Consecutive spans overlap by exactly the shared vertex, and
+                # together they cover the whole run.
+                self.assertEqual(bounds[0][0], 0)
+                self.assertEqual(bounds[-1][1], vertex_count)
+                for left, right in zip(bounds, bounds[1:]):
+                    self.assertEqual(left[1] - 1, right[0])
+                self.assertLessEqual(max(sizes) - min(sizes), 1)
 
     def test_supported_filenames_match_the_osw_validator(self):
         self.assertEqual(

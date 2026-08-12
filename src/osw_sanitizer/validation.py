@@ -32,9 +32,19 @@ class SanitizedDatasetValidationError(Exception):
 
 
 def validation_config(config: Optional[SanitizationConfig] = None) -> ValidationConfig:
-    """Judge the output by the same precision it was sanitized with."""
+    """
+    Judge the output by the same settings it was sanitized with, so the
+    validator holds the dataset to the limits that produced it.
+
+    Zero-length lines are always preserved by the sanitizer, so the validator
+    is told to allow them rather than relying on its default.
+    """
     config = config or SanitizationConfig()
-    return ValidationConfig(coordinate_precision=config.coordinate_precision)
+    return ValidationConfig(
+        coordinate_precision=config.coordinate_precision,
+        max_geometry_vertices=config.max_geometry_vertices,
+        allow_zero_length_lines=True,
+    )
 
 
 def validate_dataset(
