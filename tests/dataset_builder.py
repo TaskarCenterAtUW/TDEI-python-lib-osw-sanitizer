@@ -1,28 +1,31 @@
 """
-Build the OSW sanitizer test datasets.
+Build the OSW sanitizer test datasets into tests/assets.
 
-Each dataset is a full six-file OSW dataset (edges, lines, nodes, points,
-polygons, zones) plus the invalid inputs used by the "zip only" check:
+Each is a full six-file OSW dataset (edges, lines, nodes, points, polygons,
+zones), plus the invalid inputs used by the "zip only" check:
 
-    fixtures/passed/                 clean dataset, source geojson files
-    fixtures/passed.zip              clean dataset, zipped
-    fixtures/failure/                invalid dataset, source geojson files
-    fixtures/failure.zip             invalid dataset, zipped
-    fixtures/missing_references.zip  dangling _u_id / _v_id / _w_id references
-    fixtures/unresolvable_references.zip  references the sanitizer cannot place
-    fixtures/precision_and_duplicates.zip  long coordinates and repeated node ids
-    fixtures/collapsible_nodes.zip   duplicate nodes that collapse into one
-    fixtures/misplaced_references.zip  references resolving to the wrong place
-    fixtures/rounding_modes.zip      coordinates where round and truncate differ
-    fixtures/null_and_nan_tags.zip   null / NaN tags and their look-alikes
-    fixtures/cleanup.zip             clean dataset padded with files to strip
-    fixtures/not_a_zip.geojson       valid geojson, wrong container type
-    fixtures/corrupt.zip             .zip extension, not a zip archive
+    passed.zip                    clean dataset, no fixes applied
+    failure.zip                   non-finite coordinates and property values
+    missing_references.zip        dangling _u_id / _v_id / _w_id references
+    unresolvable_references.zip   references the sanitizer cannot place
+    precision_and_duplicates.zip  long coordinates and repeated node ids
+    collapsible_nodes.zip         duplicate nodes that collapse into one
+    misplaced_references.zip      references resolving to the wrong place
+    rounding_modes.zip            coordinates where round and truncate differ
+    null_and_nan_tags.zip         null / NaN tags and their look-alikes
+    oversized_geometry.zip        line and ring past the vertex limit
+    cleanup.zip                   clean dataset padded with files to strip
+    not_a_zip.geojson             valid geojson, wrong container type
+    corrupt.zip                   .zip extension, not a zip archive
+
+Pass a target directory to write them elsewhere, which also keeps a readable
+directory of source geojson files beside each zip.
 
 Run:  python tests/dataset_builder.py [target_dir]
 """
 
 import json
+import math
 import os
 import shutil
 import sys
@@ -261,7 +264,7 @@ def passed_dataset():
 # --------------------------------------------------------------------------- #
 # Failing dataset: edges.geojson carries a non-finite (Infinity) coordinate,
 # which cannot be sanitized into valid GeoJSON and aborts the run. The other
-# files also carry unsanitizable values so the fixture stays a failure case if
+# files also carry unsanitizable values so the dataset stays a failure case if
 # edges are ever reordered.
 # --------------------------------------------------------------------------- #
 
@@ -615,6 +618,57 @@ def null_and_nan_tags_dataset():
     return files
 
 
+def oversized_geometry_dataset():
+    """
+    An edge and a polygon carrying more than DEFAULT_MAX_GEOMETRY_VERTICES
+    vertices, so a default run splits both. The edge runs between two real
+    nodes; the split creates the node at the cut and rewires _u_id / _v_id.
+    """
+    files = passed_dataset()
+    limit = 2000
+
+    # 2500-vertex sidewalk, from node-1 to node-4.
+    long_line = [
+        [round(-122.3128411 + index * 1e-6, 7), round(47.6567214 + index * 1e-7, 7)]
+        for index in range(2500)
+    ]
+    files["edges.geojson"]["features"] = [
+        feature(
+            {
+                "_id": "edge-long",
+                "_u_id": "node-long-start",
+                "_v_id": "node-long-end",
+                "highway": "footway",
+                "footway": "sidewalk",
+            },
+            "LineString",
+            long_line,
+        )
+    ]
+    files["nodes.geojson"]["features"] = [
+        feature({"_id": "node-long-start"}, "Point", long_line[0]),
+        feature({"_id": "node-long-end"}, "Point", long_line[-1]),
+    ] + [
+        feature({"_id": node_id}, "Point", coordinates)
+        for node_id, coordinates in ZONE_RING_NODES
+    ]
+
+    # 2500-vertex ring, walked as a circle so the parts stay well formed.
+    ring = [
+        [
+            round(-122.3120000 + 0.0010000 * math.cos(2 * math.pi * index / 2500), 7),
+            round(47.6600000 + 0.0010000 * math.sin(2 * math.pi * index / 2500), 7),
+        ]
+        for index in range(2500)
+    ]
+    files["polygons.geojson"]["features"] = [
+        feature({"_id": "polygon-long", "building": "shed"}, "Polygon", [ring + [ring[0]]])
+    ]
+
+    assert len(long_line) > limit and len(ring) > limit
+    return files
+
+
 def write_cleanup_dataset(target_dir):
     """
     A clean dataset padded with everything the sanitizer strips: macOS
@@ -662,6 +716,7 @@ DATASETS = {
     "misplaced_references": misplaced_references_dataset,
     "rounding_modes": rounding_modes_dataset,
     "null_and_nan_tags": null_and_nan_tags_dataset,
+    "oversized_geometry": oversized_geometry_dataset,
 }
 
 
@@ -681,8 +736,8 @@ def build_all(target_dir=DEFAULT_TARGET_DIR, keep_source_dirs=True):
 
 def main():
     target_dir = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_TARGET_DIR
-    # The committed assets are zips only; a custom target (the local fixtures
-    # folder) also keeps the readable per-dataset directories.
+    # The committed assets are zips only; a custom target also keeps the
+    # readable per-dataset directories.
     keep_source_dirs = os.path.abspath(target_dir) != os.path.abspath(DEFAULT_TARGET_DIR)
     for path in build_all(target_dir, keep_source_dirs):
         print(f"wrote {path}")

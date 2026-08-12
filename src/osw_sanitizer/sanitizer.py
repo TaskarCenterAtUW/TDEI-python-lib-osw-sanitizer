@@ -1,3 +1,4 @@
+import copy
 import gc
 import json
 import math
@@ -8,7 +9,11 @@ from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
 import ijson
-from python_osw_validation import OSW_DATASET_FILES, dataset_key_for_filename
+from python_osw_validation import (
+    OSW_DATASET_FILES,
+    VERTEX_LIMIT_DATASETS,
+    dataset_key_for_filename,
+)
 
 from .config import ROUND, SanitizationConfig
 from .result import SanitizationResult
@@ -40,6 +45,7 @@ class OSWSanitization:
         config: Optional[SanitizationConfig] = None,
         coordinate_precision: Optional[int] = None,
         coordinate_rounding: Optional[str] = None,
+        max_geometry_vertices: Optional[int] = None,
         validate_output: Optional[bool] = None,
     ) -> None:
         if config is not None and not isinstance(config, SanitizationConfig):
@@ -56,6 +62,11 @@ class OSWSanitization:
                     default_config.coordinate_rounding
                     if coordinate_rounding is None
                     else coordinate_rounding
+                ),
+                max_geometry_vertices=(
+                    default_config.max_geometry_vertices
+                    if max_geometry_vertices is None
+                    else max_geometry_vertices
                 ),
                 validate_output=(
                     default_config.validate_output
@@ -132,6 +143,7 @@ class OSWSanitization:
                 "added_nodes": False,
                 "updated_nodes": False,
                 "collapsed_nodes": False,
+                "split_geometries": False,
             }
             sanitized_files: Dict[Any, List[str]] = {}
 
@@ -178,16 +190,21 @@ class OSWSanitization:
                         # untouched files keeps fixes.json free of empty entries.
                         removed_tags = file_metadata["removedTags"]
                         precision_updates = file_metadata["precisionUpdates"]
+                        split_geometries = file_metadata["splitGeometries"]
                         if removed_tags:
                             change_summary["removed_values"] = True
                         if precision_updates:
                             change_summary["precision_updates"] = True
-                        if removed_tags or precision_updates:
+                        if split_geometries:
+                            change_summary["split_geometries"] = True
+                        if removed_tags or precision_updates or split_geometries:
                             file_entry: Dict[str, Any] = {"filename": file_metadata["filename"]}
                             if removed_tags:
                                 file_entry["removedTags"] = removed_tags
                             if precision_updates:
                                 file_entry["precisionUpdates"] = precision_updates
+                            if split_geometries:
+                                file_entry["splitGeometries"] = split_geometries
                             fixes["files"].append(file_entry)
                     else:
                         shutil.copy2(source_path, target_path)
@@ -307,7 +324,9 @@ class OSWSanitization:
             cls._append_features(nodes_path, generated_nodes)
         else:
             nodes_path = os.path.join(sanitized_root_dir, "nodes.geojson")
-            cls._write_feature_collection(nodes_path, generated_nodes)
+            cls._write_feature_collection(
+                nodes_path, generated_nodes, cls._dataset_schema(sanitized_files)
+            )
             sanitized_files.setdefault("nodes", []).append(nodes_path)
 
         cls._fixes_entry(fixes, os.path.basename(nodes_path)).setdefault(
@@ -804,6 +823,7 @@ class OSWSanitization:
             "filename": os.path.basename(source_path),
             "removedTags": [],
             "precisionUpdates": [],
+            "splitGeometries": [],
         }
 
         try:
@@ -816,6 +836,7 @@ class OSWSanitization:
                 # streamed content is truncated and fully rewritten.
                 file_metadata["removedTags"].clear()
                 file_metadata["precisionUpdates"].clear()
+                file_metadata["splitGeometries"].clear()
                 cls._inmemory_sanitize_geojson(source_path, target_path, file_metadata, config)
         except DatasetValidationError as exc:
             # Prefix the offending filename so the failure message identifies
@@ -991,7 +1012,197 @@ class OSWSanitization:
         config: SanitizationConfig,
     ) -> List[Dict[str, Any]]:
         cls._sanitize_feature_inplace(feature, feature_index, file_metadata, config)
-        return [feature]
+        return cls._split_oversized_geometry(feature, feature_index, file_metadata, config)
+
+    @classmethod
+    def _split_oversized_geometry(
+        cls,
+        feature: Dict[str, Any],
+        feature_index: int,
+        file_metadata: Dict[str, Any],
+        config: SanitizationConfig,
+    ) -> List[Dict[str, Any]]:
+        """
+        Break a line or polygon carrying more vertices than the limit into
+        consecutive parts, each within it. Parts share a boundary vertex, so a
+        split line stays connected end to end.
+        """
+        dataset_key = cls._dataset_key_for_filename(file_metadata["filename"])
+        if dataset_key not in VERTEX_LIMIT_DATASETS:
+            return [feature]
+
+        geometry = feature.get("geometry") or {}
+        geometry_type = geometry.get("type")
+        coordinates = geometry.get("coordinates")
+        vertex_count = cls._geometry_vertex_count(geometry)
+        if vertex_count <= config.max_geometry_vertices:
+            return [feature]
+
+        original_id = cls._feature_id(feature, feature_index)
+        if geometry_type == "LineString":
+            parts = cls._split_line(feature, coordinates, config.max_geometry_vertices)
+        elif geometry_type == "Polygon":
+            parts = cls._split_polygon(feature, coordinates, config.max_geometry_vertices)
+        else:
+            parts = []
+
+        if not parts:
+            # Multi-ring polygons and other geometry types have no split that
+            # preserves what they describe, so they are reported untouched.
+            file_metadata["splitGeometries"].append(
+                {
+                    "featureIndex": feature_index,
+                    "featureId": original_id,
+                    "vertexCount": vertex_count,
+                    "maxGeometryVertices": config.max_geometry_vertices,
+                    "fixType": "oversized_geometry_not_split",
+                    "action": "left_unchanged",
+                }
+            )
+            return [feature]
+
+        split_node_ids = cls._set_split_ids(parts, feature, original_id, geometry_type)
+        file_metadata["splitGeometries"].append(
+            {
+                "featureIndex": feature_index,
+                "featureId": original_id,
+                "vertexCount": vertex_count,
+                "maxGeometryVertices": config.max_geometry_vertices,
+                "partCount": len(parts),
+                "partIds": [cls._feature_id(part, feature_index) for part in parts],
+                "generatedNodeIds": split_node_ids,
+                "fixType": "oversized_geometry_split",
+                "action": "split_feature",
+            }
+        )
+        return parts
+
+    @staticmethod
+    def _chunk_bounds(vertex_count: int, max_vertices: int) -> List[Any]:
+        """
+        Cut a run of vertices into consecutive spans that overlap by one, each
+        within ``max_vertices``.
+
+        The spans are evenly sized rather than greedily filled: packing each
+        span to the limit leaves a tail of whatever remains, and a short tail
+        of a smooth curve collapses into a degenerate sliver once coordinates
+        are rounded.
+        """
+        span_count = -(-(vertex_count - 1) // (max_vertices - 1))
+        edges = [
+            round(index * (vertex_count - 1) / span_count) for index in range(span_count + 1)
+        ]
+        return [(edges[index], edges[index + 1] + 1) for index in range(span_count)]
+
+    @classmethod
+    def _split_line(
+        cls, feature: Dict[str, Any], coordinates: Any, max_vertices: int
+    ) -> List[Dict[str, Any]]:
+        if not isinstance(coordinates, list) or len(coordinates) < 2:
+            return []
+
+        parts: List[Dict[str, Any]] = []
+        # Consecutive parts share the vertex they were cut at, so the line
+        # stays continuous across the cut.
+        for start_index, end_index in cls._chunk_bounds(len(coordinates), max_vertices):
+            part = copy.deepcopy(feature)
+            part["geometry"]["coordinates"] = coordinates[start_index:end_index]
+            parts.append(part)
+        return parts
+
+    @classmethod
+    def _split_polygon(
+        cls, feature: Dict[str, Any], coordinates: Any, max_vertices: int
+    ) -> List[Dict[str, Any]]:
+        if not isinstance(coordinates, list) or len(coordinates) != 1:
+            # Holes cannot be carried into the parts, so a polygon with
+            # interior rings is left alone.
+            return []
+        ring = coordinates[0]
+        if not isinstance(ring, list) or len(ring) < 4:
+            return []
+
+        vertices = ring[:-1] if ring[0] == ring[-1] else list(ring)
+        parts: List[Dict[str, Any]] = []
+        for start_index, end_index in cls._chunk_bounds(len(vertices), max_vertices):
+            chunk = vertices[start_index:end_index]
+            if len(chunk) < 3:
+                # Too few vertices to close into a ring: fold them into the
+                # part before rather than emit a degenerate one.
+                if parts:
+                    previous = parts[-1]["geometry"]["coordinates"][0]
+                    previous[-1:] = chunk + [previous[0]]
+                continue
+            part = copy.deepcopy(feature)
+            part["geometry"]["coordinates"] = [chunk + [chunk[0]]]
+            parts.append(part)
+        return parts
+
+    @classmethod
+    def _set_split_ids(
+        cls,
+        parts: List[Dict[str, Any]],
+        original_feature: Dict[str, Any],
+        original_id: Any,
+        geometry_type: str,
+    ) -> List[str]:
+        """
+        Give every part its own `_id`, and for split edges rewire `_u_id` /
+        `_v_id` through generated node ids. The nodes themselves are created by
+        the reference reconciliation pass, at the coordinates these ids imply.
+        """
+        original_properties = original_feature.get("properties") or {}
+        split_node_ids = [
+            f"{original_id}-split-node-{number}" for number in range(1, len(parts))
+        ]
+
+        for index, part in enumerate(parts, start=1):
+            properties = part.setdefault("properties", {})
+            part_id = f"{original_id}-part-{index}"
+            if "_id" in properties:
+                properties["_id"] = part_id
+            if "id" in part:
+                part["id"] = part_id
+
+        if geometry_type != "LineString":
+            return []
+        if "_u_id" not in original_properties and "_v_id" not in original_properties:
+            return []
+
+        for index, part in enumerate(parts):
+            properties = part["properties"]
+            if "_u_id" in original_properties:
+                properties["_u_id"] = (
+                    original_properties.get("_u_id") if index == 0 else split_node_ids[index - 1]
+                )
+            if "_v_id" in original_properties:
+                properties["_v_id"] = (
+                    original_properties.get("_v_id")
+                    if index == len(parts) - 1
+                    else split_node_ids[index]
+                )
+        return split_node_ids
+
+    @classmethod
+    def _geometry_vertex_count(cls, geometry: Dict[str, Any]) -> int:
+        """Count vertices the way the OSW validator does."""
+        geometry_type = (geometry or {}).get("type")
+        coordinates = (geometry or {}).get("coordinates")
+        if geometry_type == "LineString":
+            return len(coordinates) if isinstance(coordinates, list) else 0
+        if geometry_type == "Polygon":
+            if not isinstance(coordinates, list):
+                return 0
+            return sum(cls._ring_vertex_count(ring) for ring in coordinates)
+        return 0
+
+    @staticmethod
+    def _ring_vertex_count(ring: Any) -> int:
+        if not isinstance(ring, list) or not ring:
+            return 0
+        if len(ring) > 1 and ring[0] == ring[-1]:
+            return len(ring) - 1
+        return len(ring)
 
     @classmethod
     def _sanitize_coordinates(
@@ -1124,6 +1335,7 @@ class OSWSanitization:
             or change_summary.get("added_nodes", False)
             or change_summary.get("updated_nodes", False)
             or change_summary.get("collapsed_nodes", False)
+            or change_summary.get("split_geometries", False)
         )
         if other_updates:
             return "Dataset was sanitized for OSW compliance."
@@ -1258,11 +1470,41 @@ class OSWSanitization:
         )
 
     @classmethod
-    def _write_feature_collection(cls, path: str, features: List[Dict[str, Any]]) -> None:
+    def _write_feature_collection(
+        cls, path: str, features: List[Dict[str, Any]], schema: Optional[str] = None
+    ) -> None:
+        payload: Dict[str, Any] = {}
+        # A created file has to declare the same $schema as the dataset it
+        # joins, or the validator rejects it.
+        if schema:
+            payload["$schema"] = schema
+        payload["type"] = "FeatureCollection"
+        payload["features"] = features
         with open(path, "w", encoding="utf-8") as target_file:
-            cls._stream_json_with_decimal(
-                {"type": "FeatureCollection", "features": features}, target_file
-            )
+            cls._stream_json_with_decimal(payload, target_file)
+
+    @classmethod
+    def _dataset_schema(cls, sanitized_files: Dict[Any, List[str]]) -> Optional[str]:
+        """The `$schema` the dataset's own files declare, if any."""
+        for paths in sanitized_files.values():
+            for path in paths:
+                schema = cls._read_schema(path)
+                if schema:
+                    return schema
+        return None
+
+    @staticmethod
+    def _read_schema(path: str) -> Optional[str]:
+        try:
+            with open(path, "rb") as source_file:
+                for prefix, event, value in ijson.parse(source_file):
+                    if prefix == "$schema" and event == "string":
+                        return value
+                    if prefix == "features" and event == "start_array":
+                        break
+        except (OSError, ijson.JSONError):
+            return None
+        return None
 
     @classmethod
     def _load_geojson_payload(cls, source_path: str) -> Dict[str, Any]:

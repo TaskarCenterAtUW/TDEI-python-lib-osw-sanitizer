@@ -6,6 +6,7 @@ TRUNCATE = "truncate"
 COORDINATE_ROUNDING_MODES = (ROUND, TRUNCATE)
 
 DEFAULT_COORDINATE_PRECISION = 7
+DEFAULT_MAX_GEOMETRY_VERTICES = 2000
 DEFAULT_COORDINATE_ROUNDING = ROUND
 DEFAULT_VALIDATE_OUTPUT = True
 
@@ -19,6 +20,11 @@ class SanitizationConfig:
     # configured precision, halves away from zero; "truncate" drops the extra
     # digits, always moving toward zero.
     coordinate_rounding: str = DEFAULT_COORDINATE_ROUNDING
+    # Line and polygon features carrying more vertices than this are split into
+    # consecutive parts, each within the limit. Counted the way the OSW
+    # validator counts: every LineString coordinate, and every polygon ring
+    # vertex except the repeated closing one.
+    max_geometry_vertices: int = DEFAULT_MAX_GEOMETRY_VERTICES
     # When true, the sanitized dataset is validated with python-osw-validation
     # and the osw_data.zip bundle is published. Turn it off to sanitize without
     # judging the result against the OSW schema.
@@ -37,5 +43,11 @@ class SanitizationConfig:
             raise ValueError(
                 f"coordinate_rounding must be one of {COORDINATE_ROUNDING_MODES}."
             )
+        if isinstance(self.max_geometry_vertices, bool) or not isinstance(
+            self.max_geometry_vertices, int
+        ):
+            raise TypeError("max_geometry_vertices must be an integer.")
+        if self.max_geometry_vertices < 2:
+            raise ValueError("max_geometry_vertices must be at least 2.")
         if not isinstance(self.validate_output, bool):
             raise TypeError("validate_output must be a boolean.")
