@@ -34,8 +34,7 @@ class OSWSanitization:
     # Supported dataset keys and filename forms are owned by
     # python-osw-validation so the sanitizer keeps exactly the files the
     # validator accepts:
-    #   <key>.geojson, *.<key>.geojson,
-    #   <key>.OSW.geojson, *.<key>.OSW.geojson
+    #   <key>.geojson, *.<key>.geojson
     OSW_DATASET_KEYS = tuple(OSW_DATASET_FILES.keys())
 
     def __init__(

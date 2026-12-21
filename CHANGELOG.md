@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.2 - 2026-12-22
+
+### Breaking
+
+- Bumped `python-osw-validation` from `0.5.0` to `0.5.2`. Supported filenames
+  still come from the validator, so the sanitizer follows its changes:
+  - The `<key>.OSW.geojson` and `*.<key>.OSW.geojson` filename forms are no
+    longer supported. Such files are now dropped from the output and recorded
+    under `removedFiles` with `fixType: unsupported_file_removed`. Rename them to
+    `<key>.geojson` or `*.<key>.geojson` to keep them.
+  - The points schema no longer allows `leaf_type: "mixed"`; the allowed values
+    are `broadleaved`, `leafless`, and `needleleaved`. The sanitizer does not
+    change `leaf_type`, so a dataset carrying `"mixed"` now fails output
+    validation.
+- Updated the filename tests for the removed `.OSW.geojson` forms, and added a
+  test that a tree point with `leaf_type: "mixed"` fails output validation.
+
 ## 0.2.1 - 2026-08-12
 
 - Added configurable `max_geometry_vertices`, default `2000`, matching the OSW validator. Line and polygon features in `edges`, `lines`, `polygons`, and `zones` carrying more vertices are split into consecutive `<id>-part-<n>` parts within the limit.

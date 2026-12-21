@@ -137,11 +137,11 @@ exactly the files the OSW validator accepts. The dataset keys are
 Supported filename forms are:
 
 - `<dataset>.geojson`
-- `<dataset>.OSW.geojson`
 - `*.<dataset>.geojson`
-- `*.<dataset>.OSW.geojson`
 
-Matching is case-insensitive.
+Matching is case-insensitive. The `<dataset>.OSW.geojson` and
+`*.<dataset>.OSW.geojson` forms are no longer supported (dropped in
+`python-osw-validation` 0.5.2) and are removed as unsupported files.
 
 ### Removed Files
 
