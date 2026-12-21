@@ -935,9 +935,12 @@ class TestOSWSanitization(unittest.TestCase):
                 input_zip,
                 {
                     "edges.geojson": payload,
-                    "lines.OSW.geojson": payload,
                     "seattle.points.geojson": payload,
-                    "seattle.zones.OSW.geojson": payload,
+                    "Seattle.Zones.geojson": payload,
+                    # The .OSW.geojson forms are no longer accepted by
+                    # python-osw-validation 0.5.2, so they are removed.
+                    "lines.OSW.geojson": payload,
+                    "seattle.polygons.OSW.geojson": payload,
                     "buildings.geojson": payload,
                 },
             )
@@ -953,15 +956,22 @@ class TestOSWSanitization(unittest.TestCase):
                 names,
                 {
                     "edges.geojson",
-                    "lines.OSW.geojson",
                     "seattle.points.geojson",
-                    "seattle.zones.OSW.geojson",
+                    "Seattle.Zones.geojson",
                 },
             )
             with open(result.fixes_json, "r", encoding="utf-8") as fixes_file:
                 fixes = json.load(fixes_file)
             self.assertEqual(
-                {entry["filename"] for entry in fixes["removedFiles"]}, {"buildings.geojson"}
+                {
+                    entry["filename"]: entry["fixType"]
+                    for entry in fixes["removedFiles"]
+                },
+                {
+                    "lines.OSW.geojson": "unsupported_file_removed",
+                    "seattle.polygons.OSW.geojson": "unsupported_file_removed",
+                    "buildings.geojson": "unsupported_file_removed",
+                },
             )
 
     def test_dataset_assets_sanitize_as_documented(self):
@@ -1369,6 +1379,47 @@ class TestOSWSanitization(unittest.TestCase):
             with zipfile.ZipFile(result.updated_dataset_zip, "r") as bundle:
                 self.assertTrue(json.loads(bundle.read("validation_issues.json"))["issues"])
 
+    def test_tree_leaf_type_mixed_fails_validation(self):
+        # python-osw-validation 0.5.1 dropped "mixed" from the points schema's
+        # leaf_type enum. The sanitizer leaves the tag alone, so validation
+        # of the output rejects it.
+        with zipfile.ZipFile(ASSETS_DIR / "passed.zip", "r") as source:
+            files = {name: json.loads(source.read(name)) for name in source.namelist()}
+
+        for leaf_type, expect_success in (("broadleaved", True), ("mixed", False)):
+            with self.subTest(leaf_type=leaf_type), tempfile.TemporaryDirectory() as temp_dir:
+                dataset = json.loads(json.dumps(files))
+                dataset["points.geojson"]["features"].append(
+                    {
+                        "type": "Feature",
+                        "properties": {
+                            "_id": "point-tree",
+                            "natural": "tree",
+                            "leaf_type": leaf_type,
+                        },
+                        "geometry": {
+                            "type": "Point",
+                            "coordinates": [-122.3120001, 47.6570001],
+                        },
+                    }
+                )
+                input_zip = os.path.join(temp_dir, "trees.zip")
+                self._write_zip(input_zip, dataset)
+
+                result = OSWSanitization(
+                    input_path=input_zip, output_dir=os.path.join(temp_dir, "output")
+                ).sanitize()
+
+                self.assertEqual(result.success, expect_success, result.message)
+                if not expect_success:
+                    self.assertIn("Sanitized dataset is not a valid OSW dataset", result.message)
+                    with zipfile.ZipFile(result.updated_dataset_zip, "r") as bundle:
+                        issues = json.loads(bundle.read("validation_issues.json"))["issues"]
+                    self.assertTrue(
+                        any(issue["filename"] == "points.geojson" for issue in issues), issues
+                    )
+                    self.assertIn("mixed", json.dumps(issues))
+
     def test_validation_issue_formatting(self):
         self.assertEqual(
             format_issues(
@@ -1545,7 +1596,8 @@ class TestOSWSanitization(unittest.TestCase):
 
     def test_private_helpers_cover_edge_branches(self):
         self.assertEqual(OSWSanitization._feature_id({"properties": {"_id": ""}}, 3), 3)
-        self.assertEqual(OSWSanitization._dataset_key_for_filename("city.edges.OSW.geojson"), "edges")
+        self.assertEqual(OSWSanitization._dataset_key_for_filename("city.edges.geojson"), "edges")
+        self.assertIsNone(OSWSanitization._dataset_key_for_filename("city.edges.OSW.geojson"))
         self.assertIsNone(OSWSanitization._dataset_key_for_filename("city.buildings.geojson"))
         self.assertEqual(OSWSanitization._describe_non_finite(float("nan")), "NaN")
         self.assertEqual(OSWSanitization._sanitize_coordinates("raw", 0, "coordinates", [], SanitizationConfig()), "raw")
