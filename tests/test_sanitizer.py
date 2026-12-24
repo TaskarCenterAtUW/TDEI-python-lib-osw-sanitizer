@@ -988,6 +988,13 @@ class TestOSWSanitization(unittest.TestCase):
             "null_and_nan_tags": (True, "Invalid or empty values were removed from the dataset."),
             "oversized_geometry": (True, "Dataset was sanitized for OSW compliance."),
             "cleanup": (True, "Dataset was sanitized for OSW compliance."),
+            "passed_osw_04": (True, "No changes were needed. The dataset is already clean."),
+            "fixable_osw_04": (True, "Dataset was sanitized for OSW compliance."),
+            "missing_nodes_osw_04": (True, "Dataset was sanitized for OSW compliance."),
+            "oversized_geometry_osw_04": (True, "Dataset was sanitized for OSW compliance."),
+            "mixed_schema_versions": (False, "0.3 in lines.geojson; 0.4 in edges.geojson"),
+            "osw_04_values_in_03": (False, "edges.geojson (feature 0)"),
+            "unknown_schema_version": (False, "$schema"),
         }
 
         for name, (expected_success, expected_message) in expectations.items():
@@ -1668,6 +1675,180 @@ class TestOSWSanitization(unittest.TestCase):
             with zip_file.open(filename) as geojson_file:
                 return json.load(geojson_file)
 
+
+
+class TestOSWSchemaVersions(unittest.TestCase):
+    SCHEMA_URI = "https://sidewalks.washington.edu/opensidewalks/{}/schema.json"
+
+    def _load(self, asset):
+        with zipfile.ZipFile(ASSETS_DIR / asset, "r") as source:
+            return {name: json.loads(source.read(name)) for name in source.namelist()}
+
+    def _sanitize(self, files, **options):
+        """Returns the result, the sanitized files, and the validation issues."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_zip = os.path.join(temp_dir, "dataset.zip")
+            with zipfile.ZipFile(input_zip, "w", zipfile.ZIP_DEFLATED) as zip_file:
+                for name, payload in files.items():
+                    zip_file.writestr(name, json.dumps(payload))
+
+            result = OSWSanitization(
+                input_path=input_zip, output_dir=os.path.join(temp_dir, "output"), **options
+            ).sanitize()
+            self.assertIsNotNone(result.updated_dataset_zip, result.message)
+
+            with zipfile.ZipFile(result.updated_dataset_zip, "r") as bundle:
+                issues = json.loads(bundle.read("validation_issues.json"))["issues"]
+                with bundle.open("dataset.zip") as inner, zipfile.ZipFile(inner) as dataset:
+                    sanitized = {
+                        name: json.loads(dataset.read(name)) for name in dataset.namelist()
+                    }
+            return result, sanitized, issues
+
+    def _declare(self, files, version, names=None):
+        for name in names or files:
+            files[name]["$schema"] = self.SCHEMA_URI.format(version)
+        return files
+
+    def test_osw_04_dataset_passes_unchanged(self):
+        files = self._load("passed_osw_04.zip")
+
+        result, sanitized, issues = self._sanitize(files)
+
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(issues, [])
+        self.assertEqual(sanitized, files)
+
+    def test_02_and_03_datasets_still_pass(self):
+        # 0.2 has no wood polygons, so the 0.2 run goes without them.
+        for version in ("0.2", "0.3"):
+            with self.subTest(version=version):
+                files = self._declare(self._load("passed.zip"), version)
+                if version == "0.2":
+                    polygons = files["polygons.geojson"]
+                    polygons["features"] = [
+                        polygon
+                        for polygon in polygons["features"]
+                        if polygon["properties"].get("natural") != "wood"
+                    ]
+
+                result, sanitized, issues = self._sanitize(files)
+
+                self.assertTrue(result.success, result.message)
+                self.assertEqual(issues, [])
+                self.assertEqual(sanitized, files)
+
+    def test_splitting_an_04_edge_keeps_its_tags_on_every_part(self):
+        files = self._load("passed_osw_04.zip")
+        edge = files["edges.geojson"]["features"][0]
+        (start_x, start_y), (end_x, end_y) = edge["geometry"]["coordinates"]
+        edge["geometry"]["coordinates"] = [
+            [
+                round(start_x + (end_x - start_x) * index / 8, 7),
+                round(start_y + (end_y - start_y) * index / 8, 7),
+            ]
+            for index in range(9)
+        ]
+
+        result, sanitized, _ = self._sanitize(files, max_geometry_vertices=5)
+
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(
+            sanitized["edges.geojson"]["$schema"], self.SCHEMA_URI.format("0.4")
+        )
+        parts = [
+            feature["properties"]
+            for feature in sanitized["edges.geojson"]["features"]
+            if feature["properties"]["_id"].startswith("edge-1-part-")
+        ]
+        self.assertEqual(len(parts), 2)
+        references = ("_id", "_u_id", "_v_id")
+        expected = {
+            key: value for key, value in edge["properties"].items() if key not in references
+        }
+        for part in parts:
+            self.assertEqual(
+                {key: value for key, value in part.items() if key not in references}, expected
+            )
+
+    def test_fixable_04_asset_loses_only_its_broken_values(self):
+        files = self._load("fixable_osw_04.zip")
+        # What the asset was derived from, so the two differ only by the fixes.
+        expected = self._load("passed_osw_04.zip")
+        edges = expected["edges.geojson"]["features"]
+        del edges[0]["properties"]["bike_lane:left:width"]
+        del edges[0]["properties"]["paved_shoulder:right:width"]
+        del edges[1]["properties"]["cross_slope"]
+        edges[2]["properties"]["cross_slope"] = 0
+        expected["points.geojson"]["features"][0]["geometry"]["coordinates"] = [
+            -122.3126104,
+            47.6568012,
+        ]
+
+        result, sanitized, issues = self._sanitize(files)
+
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(issues, [])
+        self.assertEqual(sanitized, expected)
+
+    def test_oversized_04_asset_splits_at_the_default_limit(self):
+        result, sanitized, _ = self._sanitize(self._load("oversized_geometry_osw_04.zip"))
+
+        self.assertTrue(result.success, result.message)
+        parts = sanitized["edges.geojson"]["features"]
+        self.assertEqual(
+            [len(part["geometry"]["coordinates"]) for part in parts], [1251, 1250]
+        )
+        for part in parts:
+            self.assertEqual(part["properties"]["bike_lane:left"], "yes")
+            self.assertEqual(part["properties"]["sidewalk:right"], "separate")
+
+    def test_created_nodes_file_declares_the_04_schema(self):
+        files = self._load("missing_nodes_osw_04.zip")
+        self.assertNotIn("nodes.geojson", files)
+
+        result, sanitized, _ = self._sanitize(files)
+
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(
+            sanitized["nodes.geojson"]["$schema"], self.SCHEMA_URI.format("0.4")
+        )
+
+    def test_mixing_04_with_an_older_version_fails_validation(self):
+        for version in ("0.2", "0.3"):
+            with self.subTest(version=version):
+                files = self._declare(
+                    self._load("passed_osw_04.zip"), version, ["lines.geojson"]
+                )
+
+                result, _, issues = self._sanitize(files)
+
+                self.assertFalse(result.success)
+                expected = f"{version} in lines.geojson; 0.4 in edges.geojson"
+                self.assertIn(expected, result.message)
+                self.assertIn(expected, json.dumps(issues))
+
+    def test_04_only_values_fail_in_an_03_dataset(self):
+        files = self._declare(self._load("passed_osw_04.zip"), "0.3")
+
+        result, _, issues = self._sanitize(files)
+
+        self.assertFalse(result.success)
+        self.assertIn("edges.geojson", {issue["filename"] for issue in issues})
+
+    def test_missing_or_unknown_schema_version_fails_validation(self):
+        missing = self._load("passed_osw_04.zip")
+        for payload in missing.values():
+            del payload["$schema"]
+        unknown = self._declare(self._load("passed_osw_04.zip"), "9.9")
+
+        for label, files in (("missing", missing), ("unknown", unknown)):
+            with self.subTest(schema=label):
+                result, _, issues = self._sanitize(files)
+
+                self.assertFalse(result.success)
+                self.assertIn("$schema", result.message)
+                self.assertTrue(issues)
 
 
 class TestPackageVersion(unittest.TestCase):
