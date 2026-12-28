@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0 - 2026-12-24
+
+- Added support for OSW schema 0.4 by bumping `python-osw-validation` from
+  `0.5.2` to `0.6.0`. Datasets declaring OSW 0.2, 0.3, or 0.4 are now supported,
+  and 0.2 and 0.3 datasets keep working as before.
+- Output validation follows the validator's version rules:
+  - Each file is validated against the version its `$schema` declares. A missing
+    or unknown version is checked against 0.4 and fails with a `$schema` error.
+  - A dataset mixing 0.4 files with 0.2 or 0.3 files fails validation. The
+    sanitizer never changes a `$schema`, so it reports the mix rather than
+    repairing it.
+- Added test datasets for OSW 0.4 (`passed_osw_04`, `fixable_osw_04`,
+  `missing_nodes_osw_04`, `oversized_geometry_osw_04`) and for the version rules
+  (`mixed_schema_versions`, `osw_04_values_in_03`, `unknown_schema_version`),
+  with tests covering all three schema versions.
+
 ## 0.2.2 - 2026-12-22
 
 ### Breaking

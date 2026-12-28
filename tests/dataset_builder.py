@@ -43,6 +43,7 @@ DATASET_FILES = (
 
 
 OSW_SCHEMA = "https://sidewalks.washington.edu/opensidewalks/0.3/schema.json"
+OSW_SCHEMA_04 = "https://sidewalks.washington.edu/opensidewalks/0.4/schema.json"
 
 
 def feature_collection(features):
@@ -385,7 +386,9 @@ def write_dataset(target_dir, dataset_name, files):
     zip_path = os.path.join(target_dir, f"{dataset_name}.zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zip_file:
         for filename in DATASET_FILES:
-            zip_file.write(os.path.join(dataset_dir, filename), filename)
+            # A dataset may leave files out; no single one is required.
+            if filename in files:
+                zip_file.write(os.path.join(dataset_dir, filename), filename)
     return zip_path
 
 
@@ -669,6 +672,123 @@ def oversized_geometry_dataset():
     return files
 
 
+def passed_osw_04_dataset():
+    """
+    A clean OSW 0.4 dataset: every file declares the 0.4 $schema, and edges,
+    points, polygons, and zones use fields and values that 0.3 does not have.
+    """
+    files = passed_dataset()
+    for payload in files.values():
+        payload["$schema"] = OSW_SCHEMA_04
+
+    edges = files["edges.geojson"]["features"]
+    for edge, tags in (
+        (
+            edges[0],
+            {
+                "highway": "residential",
+                "surface": "chipseal",
+                "cross_slope": 0.02,
+                "bike_lane:left": "yes",
+                "bike_lane:left:separation": "flex_post",
+                "bike_lane:left:width": 1.5,
+                "paved_shoulder:right": "yes",
+                "paved_shoulder:right:width": "unknown",
+                "sidewalk:left": "separate",
+                "sidewalk:right": "no",
+            },
+        ),
+        (edges[1], {"highway": "cycleway", "surface": "asphalt", "cross_slope": -0.01}),
+        (edges[2], {"highway": "track", "surface": "sand"}),
+    ):
+        references = {key: edge["properties"][key] for key in ("_id", "_u_id", "_v_id")}
+        edge["properties"] = {**references, **tags}
+
+    for point, tags in zip(
+        files["points.geojson"]["features"],
+        (
+            {"amenity": "bicycle_parking"},
+            {"man_made": "street_cabinet"},
+            {"public_transport": "platform"},
+        ),
+    ):
+        point["properties"] = {"_id": point["properties"]["_id"], **tags}
+
+    files["polygons.geojson"]["features"][1]["properties"] = {
+        "_id": "polygon-2",
+        "public_transport": "shelter",
+    }
+    files["zones.geojson"]["features"][0]["properties"]["surface"] = "chipseal"
+    return files
+
+
+def fixable_osw_04_dataset():
+    """
+    An OSW 0.4 dataset whose 0.4-only tags carry null and NaN values, with an
+    over-long coordinate and a duplicate node: every problem is fixable.
+    """
+    files = passed_osw_04_dataset()
+    edges = files["edges.geojson"]["features"]
+    edges[0]["properties"].update(
+        {"bike_lane:left:width": None, "paved_shoulder:right:width": float("nan")}
+    )
+    edges[1]["properties"]["cross_slope"] = float("nan")
+    # Falsy but meaningful: kept.
+    edges[2]["properties"]["cross_slope"] = 0
+    files["points.geojson"]["features"][0]["geometry"]["coordinates"] = [
+        -122.312610449,
+        47.656801239,
+    ]
+    files["nodes.geojson"]["features"].append(
+        feature({"_id": "node-1-twin"}, "Point", [-122.3128411, 47.6567214])
+    )
+    edges[0]["properties"]["_u_id"] = "node-1-twin"
+    return files
+
+
+def missing_nodes_osw_04_dataset():
+    """An OSW 0.4 dataset with no nodes file, so the sanitizer creates one."""
+    files = passed_osw_04_dataset()
+    del files["nodes.geojson"]
+    return files
+
+
+def oversized_geometry_osw_04_dataset():
+    """The oversized geometries as OSW 0.4, the edge carrying 0.4-only tags."""
+    files = oversized_geometry_dataset()
+    for payload in files.values():
+        payload["$schema"] = OSW_SCHEMA_04
+    edge = files["edges.geojson"]["features"][0]
+    del edge["properties"]["footway"]
+    edge["properties"].update(
+        {"highway": "residential", "bike_lane:left": "yes", "sidewalk:right": "separate"}
+    )
+    return files
+
+
+def mixed_schema_versions_dataset():
+    """0.4 files alongside one 0.3 file, which the validator rejects."""
+    files = passed_osw_04_dataset()
+    files["lines.geojson"]["$schema"] = OSW_SCHEMA
+    return files
+
+
+def osw_04_values_in_03_dataset():
+    """0.4-only fields and values in files that declare the 0.3 $schema."""
+    files = passed_osw_04_dataset()
+    for payload in files.values():
+        payload["$schema"] = OSW_SCHEMA
+    return files
+
+
+def unknown_schema_version_dataset():
+    """Files declaring an OSW version that does not exist."""
+    files = passed_osw_04_dataset()
+    for payload in files.values():
+        payload["$schema"] = OSW_SCHEMA_04.replace("/0.4/", "/9.9/")
+    return files
+
+
 def write_cleanup_dataset(target_dir):
     """
     A clean dataset padded with everything the sanitizer strips: macOS
@@ -717,6 +837,13 @@ DATASETS = {
     "rounding_modes": rounding_modes_dataset,
     "null_and_nan_tags": null_and_nan_tags_dataset,
     "oversized_geometry": oversized_geometry_dataset,
+    "passed_osw_04": passed_osw_04_dataset,
+    "fixable_osw_04": fixable_osw_04_dataset,
+    "missing_nodes_osw_04": missing_nodes_osw_04_dataset,
+    "oversized_geometry_osw_04": oversized_geometry_osw_04_dataset,
+    "mixed_schema_versions": mixed_schema_versions_dataset,
+    "osw_04_values_in_03": osw_04_values_in_03_dataset,
+    "unknown_schema_version": unknown_schema_version_dataset,
 }
 
 
